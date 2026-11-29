@@ -1053,18 +1053,21 @@ struct App {
     update_tag: Option<String>,
     update_manual: bool,
     update_popup_dismissed: bool,
+    #[cfg_attr(feature = "store", allow(dead_code))]
     update_tx: std::sync::mpsc::Sender<Result<Option<String>, String>>,
     update_rx: std::sync::mpsc::Receiver<Result<Option<String>, String>>,
     update_thread: Option<(
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::thread::JoinHandle<()>,
     )>,
+    #[cfg_attr(feature = "store", allow(dead_code))]
     update_download_tx: std::sync::mpsc::Sender<crate::update::DownloadEvent>,
     update_download_rx: std::sync::mpsc::Receiver<crate::update::DownloadEvent>,
     update_download_thread: Option<(
         std::sync::Arc<std::sync::atomic::AtomicBool>,
         std::thread::JoinHandle<()>,
     )>,
+    #[cfg_attr(feature = "store", allow(dead_code))]
     decoder_download_tx: std::sync::mpsc::Sender<crate::update::DownloadEvent>,
     decoder_download_rx: std::sync::mpsc::Receiver<crate::update::DownloadEvent>,
     decoder_download_thread: Option<(
@@ -1614,7 +1617,11 @@ impl App {
                 (
                     visuals::AUTO_UPDATES,
                     w!("BUTTON"),
-                    "Check for updates on launch",
+                    if cfg!(feature = "store") {
+                        "Updates managed by Microsoft Store"
+                    } else {
+                        "Check for updates on launch"
+                    },
                     BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
                 ),
                 (
@@ -1925,12 +1932,18 @@ impl App {
                 WPARAM(self.settings.acrylic_blur as usize),
                 LPARAM(0),
             );
-            SendMessageW(
-                self.control(visuals::AUTO_UPDATES),
-                BM_SETCHECK,
-                WPARAM(self.settings.auto_update_check as usize),
-                LPARAM(0),
-            );
+            if cfg!(feature = "store") {
+                let ctrl = self.control(visuals::AUTO_UPDATES);
+                SendMessageW(ctrl, BM_SETCHECK, WPARAM(0), LPARAM(0));
+                let _ = EnableWindow(ctrl, false);
+            } else {
+                SendMessageW(
+                    self.control(visuals::AUTO_UPDATES),
+                    BM_SETCHECK,
+                    WPARAM(self.settings.auto_update_check as usize),
+                    LPARAM(0),
+                );
+            }
             self.text(visuals::QUALITY, self.settings.quality.label());
             self.text(visuals::GPU_PREF, self.settings.gpu_preference.label());
             self.sync_clock_controls();
@@ -3015,35 +3028,59 @@ impl App {
         }
     }
     fn check_updates(&mut self, manual: bool) -> Result<(), String> {
-        self.update_manual |= manual;
-        if self.update_manual {
-            self.set_check_updates_label("Checking...");
-        }
-        if self.update_thread.is_some() {
-            return Ok(());
-        }
-        if unsafe { SetTimer(self.hwnd, 2, 100, None) } == 0 {
-            self.set_check_updates_label("Check for updates");
-            return Err("Could not start the update check".into());
-        }
-        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancelled.clone();
-        let tx = self.update_tx.clone();
-        let hwnd = self.hwnd.0 as usize;
-        self.update_thread = Some((
-            cancelled,
-            std::thread::spawn(move || {
-                let result = crate::update::check(&flag);
-                if !flag.load(std::sync::atomic::Ordering::Relaxed) && tx.send(result).is_ok() {
-                    // SAFETY: completion targets only the owned panel, retained until the worker is joined.
-                    unsafe {
-                        let _ =
-                            PostMessageW(HWND(hwnd as *mut _), UPDATE_READY, WPARAM(0), LPARAM(0));
-                    }
+        #[cfg(feature = "store")]
+        {
+            if manual && !self.hwnd.0.is_null() {
+                let text =
+                    wide("WallpaperLive updates are managed automatically by the Microsoft Store.");
+                // SAFETY: NUL-terminated static UTF-16 message shown on owned panel HWND.
+                unsafe {
+                    let _ = MessageBoxW(
+                        self.hwnd,
+                        PCWSTR(text.as_ptr()),
+                        w!("WallpaperLive"),
+                        MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND,
+                    );
                 }
-            }),
-        ));
-        Ok(())
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "store"))]
+        {
+            self.update_manual |= manual;
+            if self.update_manual {
+                self.set_check_updates_label("Checking...");
+            }
+            if self.update_thread.is_some() {
+                return Ok(());
+            }
+            if unsafe { SetTimer(self.hwnd, 2, 100, None) } == 0 {
+                self.set_check_updates_label("Check for updates");
+                return Err("Could not start the update check".into());
+            }
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = cancelled.clone();
+            let tx = self.update_tx.clone();
+            let hwnd = self.hwnd.0 as usize;
+            self.update_thread = Some((
+                cancelled,
+                std::thread::spawn(move || {
+                    let result = crate::update::check(&flag);
+                    if !flag.load(std::sync::atomic::Ordering::Relaxed) && tx.send(result).is_ok() {
+                        // SAFETY: completion targets only the owned panel, retained until the worker is joined.
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd as *mut _),
+                                UPDATE_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }),
+            ));
+            Ok(())
+        }
     }
     fn update_ready(&mut self) -> Result<(), String> {
         if self
@@ -3124,54 +3161,69 @@ impl App {
         Ok(())
     }
     fn start_update_download(&mut self) -> Result<(), String> {
-        let Some(tag) = self.update_tag.clone() else {
-            return Ok(());
-        };
-        if self.update_download_thread.is_some() {
-            return Ok(());
+        #[cfg(feature = "store")]
+        {
+            Err("Updates are managed by the Microsoft Store.".into())
         }
-        let updates_dir = self
-            .config
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("updates"))
-            .unwrap_or_else(|| std::env::temp_dir().join("WallpaperLive-updates"));
-        crate::update_popup::set_progress(self.hwnd, Some(0));
-        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancelled.clone();
-        let tx = self.update_download_tx.clone();
-        let hwnd = self.hwnd.0 as usize;
-        self.update_download_thread = Some((
-            cancelled,
-            std::thread::spawn(move || {
-                let post_event = |event: crate::update::DownloadEvent| {
-                    if !flag.load(std::sync::atomic::Ordering::Relaxed) && tx.send(event).is_ok() {
-                        // SAFETY: completion targets only the owned panel HWND until the worker joins on Drop.
-                        unsafe {
-                            let _ = PostMessageW(
-                                HWND(hwnd as *mut _),
-                                UPDATE_DOWNLOAD,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+        #[cfg(not(feature = "store"))]
+        {
+            let Some(tag) = self.update_tag.clone() else {
+                return Ok(());
+            };
+            if self.update_download_thread.is_some() {
+                return Ok(());
+            }
+            let updates_dir = self
+                .config
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join("updates"))
+                .unwrap_or_else(|| std::env::temp_dir().join("WallpaperLive-updates"));
+            crate::update_popup::set_progress(self.hwnd, Some(0));
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = cancelled.clone();
+            let tx = self.update_download_tx.clone();
+            let hwnd = self.hwnd.0 as usize;
+            self.update_download_thread = Some((
+                cancelled,
+                std::thread::spawn(move || {
+                    let post_event = |event: crate::update::DownloadEvent| {
+                        if !flag.load(std::sync::atomic::Ordering::Relaxed)
+                            && tx.send(event).is_ok()
+                        {
+                            // SAFETY: completion targets only the owned panel HWND until the worker joins on Drop.
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd as *mut _),
+                                    UPDATE_DOWNLOAD,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                         }
+                    };
+                    let result = crate::update::download_verified_installer(
+                        &tag,
+                        &updates_dir,
+                        &flag,
+                        |pct| {
+                            if pct == Some(100) {
+                                post_event(crate::update::DownloadEvent::Verifying);
+                            } else {
+                                post_event(crate::update::DownloadEvent::Progress(pct));
+                            }
+                        },
+                    );
+                    match result {
+                        Ok((path, sha)) => {
+                            post_event(crate::update::DownloadEvent::Ready(path, sha))
+                        }
+                        Err(err) => post_event(crate::update::DownloadEvent::Failed(err)),
                     }
-                };
-                let result =
-                    crate::update::download_verified_installer(&tag, &updates_dir, &flag, |pct| {
-                        if pct == Some(100) {
-                            post_event(crate::update::DownloadEvent::Verifying);
-                        } else {
-                            post_event(crate::update::DownloadEvent::Progress(pct));
-                        }
-                    });
-                match result {
-                    Ok((path, sha)) => post_event(crate::update::DownloadEvent::Ready(path, sha)),
-                    Err(err) => post_event(crate::update::DownloadEvent::Failed(err)),
-                }
-            }),
-        ));
-        Ok(())
+                }),
+            ));
+            Ok(())
+        }
     }
     fn update_download_event(&mut self) -> Result<bool, String> {
         let mut launch_target: Option<(PathBuf, [u8; 32])> = None;
@@ -3221,70 +3273,95 @@ impl App {
         Ok(false)
     }
     fn start_decoder_download(&mut self, pending_path: PathBuf) -> Result<(), String> {
-        if self.decoder_download_thread.is_some() {
-            self.pending_decoder_apply = Some(pending_path);
-            return Ok(());
+        #[cfg(feature = "store")]
+        {
+            let _ = pending_path;
+            Err(
+                "Bundled native video decoder is missing. Reinstall WallpaperLive from the Microsoft Store."
+                    .into(),
+            )
         }
-        let runtime_dir = std::env::current_exe()
-            .map_err(|e| e.to_string())?
-            .parent()
-            .ok_or("Application directory not found")?
-            .join("runtime");
-        self.pending_decoder_apply = Some(pending_path);
-        self.error = None;
-        self.decoder_download_status = Some("Downloading native decoder... 0%".into());
-        self.update_status();
-        crate::update_popup::set_decoder_progress(self.hwnd, Some(0));
+        #[cfg(not(feature = "store"))]
+        {
+            if self.decoder_download_thread.is_some() {
+                self.pending_decoder_apply = Some(pending_path);
+                return Ok(());
+            }
+            let runtime_dir = std::env::current_exe()
+                .map_err(|e| e.to_string())?
+                .parent()
+                .ok_or("Application directory not found")?
+                .join("runtime");
+            self.pending_decoder_apply = Some(pending_path);
+            self.error = None;
+            self.decoder_download_status = Some("Downloading native decoder... 0%".into());
+            self.update_status();
+            crate::update_popup::set_decoder_progress(self.hwnd, Some(0));
 
-        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = cancelled.clone();
-        let tx = self.decoder_download_tx.clone();
-        let hwnd = self.hwnd.0 as usize;
-        self.decoder_download_thread = Some((
-            cancelled,
-            std::thread::spawn(move || {
-                let post_event = |event: crate::update::DownloadEvent| {
-                    if !flag.load(std::sync::atomic::Ordering::Relaxed) && tx.send(event).is_ok() {
-                        // SAFETY: completion targets only the owned panel HWND until the worker joins on Drop.
-                        unsafe {
-                            let _ = PostMessageW(
-                                HWND(hwnd as *mut _),
-                                DECODER_DOWNLOAD,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+            let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = cancelled.clone();
+            let tx = self.decoder_download_tx.clone();
+            let hwnd = self.hwnd.0 as usize;
+            self.decoder_download_thread = Some((
+                cancelled,
+                std::thread::spawn(move || {
+                    let post_event = |event: crate::update::DownloadEvent| {
+                        if !flag.load(std::sync::atomic::Ordering::Relaxed)
+                            && tx.send(event).is_ok()
+                        {
+                            // SAFETY: completion targets only the owned panel HWND until the worker joins on Drop.
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd as *mut _),
+                                    DECODER_DOWNLOAD,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                         }
+                    };
+                    let result =
+                        crate::update::download_verified_decoder(&runtime_dir, &flag, |pct| {
+                            if pct == Some(100) {
+                                post_event(crate::update::DownloadEvent::Verifying);
+                            } else {
+                                post_event(crate::update::DownloadEvent::Progress(pct));
+                            }
+                        });
+                    match result {
+                        Ok((path, sha)) => {
+                            post_event(crate::update::DownloadEvent::Ready(path, sha))
+                        }
+                        Err(err) => post_event(crate::update::DownloadEvent::Failed(err)),
                     }
-                };
-                let result = crate::update::download_verified_decoder(&runtime_dir, &flag, |pct| {
-                    if pct == Some(100) {
-                        post_event(crate::update::DownloadEvent::Verifying);
-                    } else {
-                        post_event(crate::update::DownloadEvent::Progress(pct));
-                    }
-                });
-                match result {
-                    Ok((path, sha)) => post_event(crate::update::DownloadEvent::Ready(path, sha)),
-                    Err(err) => post_event(crate::update::DownloadEvent::Failed(err)),
-                }
-            }),
-        ));
-        Ok(())
+                }),
+            ));
+            Ok(())
+        }
     }
     fn ensure_decoder_for(&mut self, source: &Path) -> Result<bool, String> {
         if decoder_path().is_ok() {
             return Ok(true);
         }
-        if self.hwnd.0.is_null() {
+        #[cfg(feature = "store")]
+        {
+            let _ = source;
             let _ = decoder_path()?;
-            return Ok(true);
+            Ok(true)
         }
-        self.pending_decoder_apply = Some(source.to_path_buf());
-        if self.decoder_download_thread.is_some() {
-            return Ok(false);
+        #[cfg(not(feature = "store"))]
+        {
+            if self.hwnd.0.is_null() {
+                let _ = decoder_path()?;
+                return Ok(true);
+            }
+            self.pending_decoder_apply = Some(source.to_path_buf());
+            if self.decoder_download_thread.is_some() {
+                return Ok(false);
+            }
+            crate::update_popup::show_decoder(self.hwnd, ACTION);
+            Ok(false)
         }
-        crate::update_popup::show_decoder(self.hwnd, ACTION);
-        Ok(false)
     }
     fn decoder_download_event(&mut self) -> Result<bool, String> {
         let mut ready_path: Option<PathBuf> = None;
@@ -5058,18 +5135,20 @@ impl App {
                 }
             }
             visuals::AUTO_UPDATES => {
-                let enabled = unsafe {
-                    SendMessageW(
-                        self.control(visuals::AUTO_UPDATES),
-                        BM_GETCHECK,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                    .0
-                } == BST_CHECKED.0 as isize;
-                self.settings.auto_update_check = enabled;
-                if !self.config.as_os_str().is_empty() {
-                    self.save()?;
+                if !cfg!(feature = "store") {
+                    let enabled = unsafe {
+                        SendMessageW(
+                            self.control(visuals::AUTO_UPDATES),
+                            BM_GETCHECK,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                        .0
+                    } == BST_CHECKED.0 as isize;
+                    self.settings.auto_update_check = enabled;
+                    if !self.config.as_os_str().is_empty() {
+                        self.save()?;
+                    }
                 }
             }
             visuals::QUALITY => {
@@ -5581,10 +5660,12 @@ impl Drop for RegKey {
         }
     }
 }
+#[cfg(not(feature = "store"))]
 fn startup_command() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Ok(format!("\"{}\" --background", exe.display()))
 }
+#[cfg(not(feature = "store"))]
 fn startup_key() -> Result<RegKey, String> {
     let mut key = HKEY::default();
     unsafe {
@@ -5600,6 +5681,7 @@ fn startup_key() -> Result<RegKey, String> {
     .map_err(native_error)?;
     Ok(RegKey(key))
 }
+#[cfg(not(feature = "store"))]
 fn startup_value(key: &RegKey) -> Result<Option<String>, String> {
     let mut size = 0;
     let mut kind = REG_VALUE_TYPE::default();
@@ -5645,10 +5727,12 @@ fn startup_value(key: &RegKey) -> Result<Option<String>, String> {
         .collect();
     Ok(Some(String::from_utf16_lossy(&units)))
 }
+#[cfg(not(feature = "store"))]
 fn startup_enabled() -> Result<bool, String> {
     let key = startup_key()?;
     Ok(startup_value(&key)?.as_deref() == Some(&startup_command()?))
 }
+#[cfg(not(feature = "store"))]
 fn set_startup(enabled: bool) -> Result<(), String> {
     let key = startup_key()?;
     let expected = startup_command()?;
@@ -5671,6 +5755,63 @@ fn set_startup(enabled: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "store")]
+fn startup_enabled() -> Result<bool, String> {
+    use windows::ApplicationModel::{StartupTask, StartupTaskState};
+    let task = StartupTask::GetAsync(&windows::core::HSTRING::from("WallpaperLiveStartup"))
+        .map_err(native_error)?
+        .get()
+        .map_err(native_error)?;
+    let state = task.State().map_err(native_error)?;
+    Ok(matches!(
+        state,
+        StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy
+    ))
+}
+
+#[cfg(feature = "store")]
+fn set_startup(enabled: bool) -> Result<(), String> {
+    use windows::ApplicationModel::{StartupTask, StartupTaskState};
+    let task = StartupTask::GetAsync(&windows::core::HSTRING::from("WallpaperLiveStartup"))
+        .map_err(native_error)?
+        .get()
+        .map_err(native_error)?;
+    if enabled {
+        let state = task
+            .RequestEnableAsync()
+            .map_err(native_error)?
+            .get()
+            .map_err(native_error)?;
+        match state {
+            StartupTaskState::Enabled | StartupTaskState::EnabledByPolicy => Ok(()),
+            StartupTaskState::DisabledByUser => Err(
+                "Windows startup is disabled in Settings -> Apps -> Startup. Enable WallpaperLive there."
+                    .into(),
+            ),
+            StartupTaskState::DisabledByPolicy => {
+                Err("Windows startup is disabled by system policy.".into())
+            }
+            _ => Err("Could not enable Windows startup for WallpaperLive.".into()),
+        }
+    } else {
+        task.Disable().map_err(native_error)
+    }
+}
+
+#[cfg(feature = "store")]
+fn launched_by_startup_task() -> bool {
+    use windows::ApplicationModel::{Activation::ActivationKind, AppInstance};
+    AppInstance::GetActivatedEventArgs()
+        .ok()
+        .and_then(|args| args.Kind().ok())
+        == Some(ActivationKind::StartupTask)
+}
+
+#[cfg(not(feature = "store"))]
+fn launched_by_startup_task() -> bool {
+    false
 }
 
 pub fn cleanup_uninstall() {
@@ -6056,7 +6197,7 @@ pub fn run() -> Result<(), String> {
         );
         let _window_hooks = WindowHookGuard::install(hwnd);
         let args: Vec<_> = std::env::args_os().skip(1).collect();
-        let background = args.iter().any(|a| a == "--background");
+        let background = args.iter().any(|a| a == "--background") || launched_by_startup_task();
         if let Some(path) = args.iter().find(|a| *a != "--background") {
             app.selected = Some(PathBuf::from(path));
         }
@@ -6077,7 +6218,8 @@ pub fn run() -> Result<(), String> {
         }
         app.update_status();
         app.sync_clock();
-        if app.settings.auto_update_check
+        if !cfg!(feature = "store")
+            && app.settings.auto_update_check
             && let Err(error) = app.check_updates(false)
         {
             app.set_error(error);

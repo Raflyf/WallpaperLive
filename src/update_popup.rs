@@ -1,3 +1,4 @@
+#![cfg_attr(feature = "store", allow(dead_code))]
 use crate::visuals::{
     self, DECODER_DISMISS, DECODER_NOW, UPDATE_DISABLE, UPDATE_DISMISS, UPDATE_NOW,
     UPDATE_WHATS_NEW, UpdatePopupHit, UpdatePopupLayout,

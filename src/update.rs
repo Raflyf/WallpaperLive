@@ -1,3 +1,4 @@
+#![cfg_attr(feature = "store", allow(dead_code))]
 use std::{
     ffi::{OsStr, c_void},
     fs::{self, File, OpenOptions},

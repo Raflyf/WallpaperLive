@@ -219,10 +219,14 @@ pub fn trusted_runtime_decoder_path() -> Result<PathBuf, String> {
             return Ok(candidate);
         }
     }
-    Err(
-        "Decoder is missing. Run scripts\\Get-Decoder.ps1 from the install folder once, then try again."
-            .into(),
-    )
+    if cfg!(feature = "store") {
+        Err("Bundled decoder is missing. Reinstall WallpaperLive from the Microsoft Store.".into())
+    } else {
+        Err(
+            "Decoder is missing. Run scripts\\Get-Decoder.ps1 from the install folder once, then try again."
+                .into(),
+        )
+    }
 }
 
 impl Api {

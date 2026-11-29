@@ -1,0 +1,68 @@
+name: Build Microsoft Store MSIX
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: 'Partner Center Package/Identity/Name (e.g. 12345Raflyf.WallpaperLive)'
+        required: true
+        type: string
+      publisher:
+        description: 'Partner Center Package/Identity/Publisher (e.g. CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX)'
+        required: true
+        type: string
+      publisher_display_name:
+        description: 'Partner Center PublisherDisplayName'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  msix:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw "rustup failed: $LASTEXITCODE" }
+      - name: Clippy (store feature)
+        run: |
+          cargo +stable clippy --locked --features store --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "clippy store failed: $LASTEXITCODE" }
+      - name: Download pinned libmpv decoder
+        run: |
+          & .\scripts\Get-Decoder.ps1 -Destination .\runtime
+      - name: Build Store MSIX package
+        env:
+          MSIX_PACKAGE_NAME: ${{ inputs.package_name }}
+          MSIX_PUBLISHER: ${{ inputs.publisher }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ inputs.publisher_display_name }}
+        run: |
+          & .\scripts\Msix.ps1 `
+            -PackageName $env:MSIX_PACKAGE_NAME `
+            -Publisher $env:MSIX_PUBLISHER `
+            -PublisherDisplayName $env:MSIX_PUBLISHER_DISPLAY_NAME `
+            -DecoderPath .\runtime\libmpv-2.dll `
+            -OutputDirectory .\dist
+          $pkg = @(Get-ChildItem -LiteralPath .\dist -Filter 'WallpaperLive-v*-x64.msix' -File)
+          if ($pkg.Count -ne 1) { throw 'Expected exactly one MSIX package.' }
+          $hash = (Get-FileHash -LiteralPath $pkg[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist\SHA256SUMS.txt'), "$hash  $($pkg[0].Name)`n", [Text.Encoding]::ASCII)
+      - name: Upload MSIX artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wallpaperlive-msix-x64
+          path: |
+            dist/WallpaperLive-v*-x64.msix
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
