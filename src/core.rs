@@ -1,6 +1,135 @@
 use std::path::{Path, PathBuf};
 
 pub const FPS_OPTIONS: [u32; 4] = [24, 30, 45, 60];
+pub const VOLUME_OPTIONS: [u8; 6] = [0, 15, 30, 50, 75, 100];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BatteryPause {
+    Off,
+    #[default]
+    Always,
+    SaverOnly,
+}
+
+impl BatteryPause {
+    pub fn should_pause(self, on_battery: bool, battery_saver: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Always => on_battery,
+            Self::SaverOnly => on_battery && battery_saver,
+        }
+    }
+
+    pub fn mode_label(self) -> &'static str {
+        match self {
+            Self::Off | Self::Always => "Always",
+            Self::SaverOnly => "Saver only",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Slideshow {
+    #[default]
+    Off,
+    Min5,
+    Min15,
+    Min30,
+    Min60,
+    Shuffle5,
+    Shuffle15,
+    Shuffle30,
+    Shuffle60,
+}
+
+pub const SLIDESHOW_OPTIONS: [Slideshow; 9] = [
+    Slideshow::Off,
+    Slideshow::Min5,
+    Slideshow::Min15,
+    Slideshow::Min30,
+    Slideshow::Min60,
+    Slideshow::Shuffle5,
+    Slideshow::Shuffle15,
+    Slideshow::Shuffle30,
+    Slideshow::Shuffle60,
+];
+
+impl Slideshow {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Min5 => "5m",
+            Self::Min15 => "15m",
+            Self::Min30 => "30m",
+            Self::Min60 => "60m",
+            Self::Shuffle5 => "shuffle-5m",
+            Self::Shuffle15 => "shuffle-15m",
+            Self::Shuffle30 => "shuffle-30m",
+            Self::Shuffle60 => "shuffle-60m",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "5m" => Some(Self::Min5),
+            "15m" => Some(Self::Min15),
+            "30m" => Some(Self::Min30),
+            "60m" => Some(Self::Min60),
+            "shuffle-5m" => Some(Self::Shuffle5),
+            "shuffle-15m" => Some(Self::Shuffle15),
+            "shuffle-30m" => Some(Self::Shuffle30),
+            "shuffle-60m" => Some(Self::Shuffle60),
+            _ => None,
+        }
+    }
+
+    pub fn interval(self) -> Option<std::time::Duration> {
+        let mins = match self {
+            Self::Off => return None,
+            Self::Min5 | Self::Shuffle5 => 5,
+            Self::Min15 | Self::Shuffle15 => 15,
+            Self::Min30 | Self::Shuffle30 => 30,
+            Self::Min60 | Self::Shuffle60 => 60,
+        };
+        Some(std::time::Duration::from_secs(mins * 60))
+    }
+
+    pub fn is_shuffle(self) -> bool {
+        match self {
+            Self::Off | Self::Min5 | Self::Min15 | Self::Min30 | Self::Min60 => false,
+            Self::Shuffle5 | Self::Shuffle15 | Self::Shuffle30 | Self::Shuffle60 => true,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Slideshow: Off",
+            Self::Min5 => "Slideshow: Every 5 min",
+            Self::Min15 => "Slideshow: Every 15 min",
+            Self::Min30 => "Slideshow: Every 30 min",
+            Self::Min60 => "Slideshow: Every 1 hour",
+            Self::Shuffle5 => "Slideshow: 5m (Shuffle)",
+            Self::Shuffle15 => "Slideshow: 15m (Shuffle)",
+            Self::Shuffle30 => "Slideshow: 30m (Shuffle)",
+            Self::Shuffle60 => "Slideshow: 1h (Shuffle)",
+        }
+    }
+
+    pub fn option_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Min5 => "Every 5 min (In order)",
+            Self::Min15 => "Every 15 min (In order)",
+            Self::Min30 => "Every 30 min (In order)",
+            Self::Min60 => "Every 1 hour (In order)",
+            Self::Shuffle5 => "Every 5 min (Shuffle)",
+            Self::Shuffle15 => "Every 15 min (Shuffle)",
+            Self::Shuffle30 => "Every 30 min (Shuffle)",
+            Self::Shuffle60 => "Every 1 hour (Shuffle)",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Quality {
@@ -126,11 +255,14 @@ pub struct Settings {
     pub wallpapers: Vec<(String, PathBuf)>,
     pub fit: Fit,
     pub pause_battery: bool,
+    pub battery_saver_only: bool,
     pub audio_enabled: bool,
+    pub audio_volume: u8,
     pub pause_fullscreen: bool,
     pub fps: u32,
     pub quality: Quality,
     pub gpu_preference: GpuPreference,
+    pub slideshow: Slideshow,
     pub acrylic_blur: bool,
     pub auto_update_check: bool,
     pub clock_enabled: bool,
@@ -151,11 +283,14 @@ impl Default for Settings {
             wallpapers: Vec::new(),
             fit: Fit::Fill,
             pause_battery: true,
+            battery_saver_only: false,
             audio_enabled: false,
+            audio_volume: 100,
             pause_fullscreen: true,
             fps: 30,
             quality: Quality::Optimize,
             gpu_preference: GpuPreference::Auto,
+            slideshow: Slideshow::Off,
             acrylic_blur: false,
             auto_update_check: true,
             clock_enabled: false,
@@ -171,6 +306,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn battery_pause(&self) -> BatteryPause {
+        if !self.pause_battery {
+            BatteryPause::Off
+        } else if self.battery_saver_only {
+            BatteryPause::SaverOnly
+        } else {
+            BatteryPause::Always
+        }
+    }
+
     pub fn encode(&self) -> Result<String, String> {
         let path = self
             .path
@@ -186,6 +331,9 @@ impl Settings {
         }
         if !FPS_OPTIONS.contains(&self.fps) {
             return Err("Invalid frame-rate limit".into());
+        }
+        if self.audio_volume > 100 {
+            return Err("Invalid audio volume".into());
         }
         if self.wallpapers.len() > 64 {
             return Err("Too many display wallpaper assignments".into());
@@ -230,6 +378,15 @@ impl Settings {
         }
         if self.gpu_preference != GpuPreference::Auto {
             let _ = writeln!(content, "gpu={}", self.gpu_preference.key());
+        }
+        if self.audio_volume != 100 {
+            let _ = writeln!(content, "volume={}", self.audio_volume);
+        }
+        if self.battery_saver_only {
+            content.push_str("battery_saver=true\n");
+        }
+        if self.slideshow != Slideshow::Off {
+            let _ = writeln!(content, "slideshow={}", self.slideshow.key());
         }
         if !self.auto_update_check {
             content.push_str("updates=false\n");
@@ -276,6 +433,9 @@ impl Settings {
         let mut acrylic = None;
         let mut quality = None;
         let mut gpu_preference = None;
+        let mut audio_volume = None;
+        let mut battery_saver_only = None;
+        let mut slideshow = None;
         let mut auto_update_check = None;
         let mut clock_enabled = None;
         let mut clock_locked = None;
@@ -308,6 +468,26 @@ impl Settings {
                     lines.pop();
                     gpu_preference =
                         Some(GpuPreference::from_key(v).ok_or("Invalid GPU preference setting")?);
+                } else if let Some(v) = last.strip_prefix("volume=")
+                    && audio_volume.is_none()
+                {
+                    lines.pop();
+                    let vol = v
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|vol| *vol <= 100)
+                        .ok_or("Invalid audio volume setting")?;
+                    audio_volume = Some(vol);
+                } else if let Some(v) = last.strip_prefix("battery_saver=")
+                    && battery_saver_only.is_none()
+                {
+                    lines.pop();
+                    battery_saver_only = Some(parse_bool(v, "Invalid battery saver setting")?);
+                } else if let Some(v) = last.strip_prefix("slideshow=")
+                    && slideshow.is_none()
+                {
+                    lines.pop();
+                    slideshow = Some(Slideshow::from_key(v).ok_or("Invalid slideshow setting")?);
                 } else if let Some(v) = last.strip_prefix("updates=")
                     && auto_update_check.is_none()
                 {
@@ -423,9 +603,10 @@ impl Settings {
             "fit=contain" => Fit::Contain,
             _ => return Err("Invalid display fit mode".into()),
         };
-        let pause_battery = match lines[2] {
-            "battery=true" => true,
-            "battery=false" => false,
+        let (pause_battery, battery_saver_from_line) = match lines[2] {
+            "battery=true" => (true, false),
+            "battery=false" => (false, false),
+            "battery=saver" => (true, true),
             _ => return Err("Invalid battery pause setting".into()),
         };
         let monitor = lines[3]
@@ -475,11 +656,14 @@ impl Settings {
             wallpapers,
             fit,
             pause_battery,
+            battery_saver_only: battery_saver_only.unwrap_or(battery_saver_from_line),
             audio_enabled,
+            audio_volume: audio_volume.unwrap_or(100),
             pause_fullscreen,
             fps,
             quality: quality.unwrap_or(Quality::Optimize),
             gpu_preference: gpu_preference.unwrap_or(GpuPreference::Auto),
+            slideshow: slideshow.unwrap_or(Slideshow::Off),
             acrylic_blur: acrylic.unwrap_or(false),
             auto_update_check: auto_update_check.unwrap_or(true),
             clock_enabled: clock_enabled.unwrap_or(false),
@@ -503,6 +687,7 @@ pub struct PauseReasons {
     pub display_off: bool,
     pub suspended: bool,
     pub battery: bool,
+    pub battery_saver: bool,
     pub fullscreen: bool,
     pub maximized: bool,
     pub occluded: bool,
@@ -542,6 +727,8 @@ impl PauseReasons {
             Some("Paused: display off")
         } else if self.manual {
             Some("Paused manually")
+        } else if self.battery_saver {
+            Some("Paused: battery saver")
         } else if self.battery {
             Some("Paused: on battery")
         } else if self.maximized {
@@ -880,11 +1067,14 @@ mod tests {
             wallpapers: Vec::new(),
             fit: Fit::Contain,
             pause_battery: false,
+            battery_saver_only: true,
             audio_enabled: true,
+            audio_volume: 65,
             pause_fullscreen: false,
             fps: 45,
             quality: Quality::High,
             gpu_preference: GpuPreference::HighPerformance,
+            slideshow: Slideshow::Shuffle15,
             acrylic_blur: true,
             auto_update_check: false,
             clock_enabled: true,
@@ -1315,5 +1505,68 @@ mod tests {
             occluded_reason.reason(),
             Some("Paused: fullscreen application")
         );
+    }
+
+    #[test]
+    fn volume_battery_saver_and_slideshow_roundtrip_and_validate() {
+        for volume in [0u8, 15, 42, 75, 100] {
+            let settings = Settings {
+                audio_volume: volume,
+                ..Settings::default()
+            };
+            let decoded = Settings::decode(&settings.encode().unwrap()).unwrap();
+            assert_eq!(decoded.audio_volume, volume);
+        }
+        assert!(
+            Settings {
+                audio_volume: 101,
+                ..Settings::default()
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            Settings::decode(&format!(
+                "{}volume=101\n",
+                Settings::default().encode().unwrap()
+            ))
+            .is_err()
+        );
+
+        for slideshow in SLIDESHOW_OPTIONS {
+            let settings = Settings {
+                slideshow,
+                ..Settings::default()
+            };
+            let decoded = Settings::decode(&settings.encode().unwrap()).unwrap();
+            assert_eq!(decoded.slideshow, slideshow);
+        }
+        assert!(
+            Settings::decode(&format!(
+                "{}slideshow=2m\n",
+                Settings::default().encode().unwrap()
+            ))
+            .is_err()
+        );
+
+        let saver = Settings {
+            pause_battery: true,
+            battery_saver_only: true,
+            ..Settings::default()
+        };
+        assert_eq!(saver.battery_pause(), BatteryPause::SaverOnly);
+        let decoded = Settings::decode(&saver.encode().unwrap()).unwrap();
+        assert_eq!(decoded, saver);
+        assert!(BatteryPause::Always.should_pause(true, false));
+        assert!(!BatteryPause::Always.should_pause(false, true));
+        assert!(!BatteryPause::SaverOnly.should_pause(true, false));
+        assert!(BatteryPause::SaverOnly.should_pause(true, true));
+        assert!(!BatteryPause::Off.should_pause(true, true));
+
+        let reason = PauseReasons {
+            battery_saver: true,
+            ..Default::default()
+        };
+        assert_eq!(reason.reason(), Some("Paused: battery saver"));
     }
 }

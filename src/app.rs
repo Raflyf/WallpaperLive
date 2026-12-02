@@ -9,6 +9,7 @@ use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
     io::{Read, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     rc::Rc,
     sync::OnceLock,
@@ -77,6 +78,9 @@ const THUMBNAIL: u32 = WM_APP + 9;
 const PREPARED: u32 = WM_APP + 10;
 const UPDATE_READY: u32 = WM_APP + 11;
 const UPDATE_RELEASE: usize = visuals::CHECK_UPDATES;
+const TRAY_AUDIO: usize = 182;
+const POWER_SAVING_STATUS_GUID: windows::core::GUID =
+    windows::core::GUID::from_u128(0xE009_58C0_C213_4ACE_AC77_FECC_ED2E_EEA5);
 const CONTEXT_MENU: u32 = WM_APP + 12;
 const UPDATE_DOWNLOAD: u32 = WM_APP + 13;
 const DECODER_DOWNLOAD: u32 = WM_APP + 14;
@@ -278,6 +282,260 @@ const TB_CMD_UPDATE: usize = 5;
 const TB_CMD_PATTERN: usize = 6;
 const TB_CMD_REDUCE_MOTION: usize = 7;
 const TB_CMD_SUPPORT: usize = 8;
+const TB_PIPE_NAME: &str = r"\\.\pipe\Raflyf.TransparentBar.Menu.v1";
+const TB_MAX_RESPONSE_BYTES: usize = 8192;
+const TB_MAX_MENU_ITEMS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DynamicMenuItem {
+    id: usize,
+    label: String,
+    checked: bool,
+    separator_before: bool,
+}
+
+fn strip_win32_mnemonic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if chars.peek() == Some(&'&') {
+                let _ = chars.next();
+                out.push('&');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_dynamic_menu(raw: &str) -> Result<Vec<DynamicMenuItem>, String> {
+    if raw.len() > TB_MAX_RESPONSE_BYTES {
+        return Err("TransparentBar menu response exceeded size limit".into());
+    }
+    let mut lines = raw.lines();
+    if lines.next() != Some("v1") {
+        return Err("Unsupported TransparentBar menu protocol version".into());
+    }
+    let mut items = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for line in lines {
+        if line.is_empty() || line == "end" {
+            break;
+        }
+        if items.len() >= TB_MAX_MENU_ITEMS {
+            return Err("TransparentBar menu exceeded item limit".into());
+        }
+        let mut parts = line.split('\t');
+        let id = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&id| id > 0)
+            .ok_or("Invalid TransparentBar menu item id")?;
+        let checked = match parts.next() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => return Err("Invalid TransparentBar menu checked flag".into()),
+        };
+        let separator_before = match parts.next() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => return Err("Invalid TransparentBar menu separator flag".into()),
+        };
+        let raw_label = parts.next().ok_or("Missing TransparentBar menu label")?;
+        if parts.next().is_some() || raw_label.chars().any(char::is_control) {
+            return Err("Malformed TransparentBar menu entry".into());
+        }
+        let label = strip_win32_mnemonic(raw_label).trim().to_owned();
+        if label.is_empty() || !seen_ids.insert(id) {
+            return Err("Invalid or duplicate TransparentBar menu entry".into());
+        }
+        items.push(DynamicMenuItem {
+            id,
+            label,
+            checked,
+            separator_before,
+        });
+    }
+    if items.is_empty() {
+        return Err("TransparentBar returned an empty menu".into());
+    }
+    Ok(items)
+}
+
+fn query_transparentbar_pipe(request: &str, multi_line: bool) -> Result<String, String> {
+    let mut file = None;
+    for _ in 0..20 {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0)
+            .open(TB_PIPE_NAME)
+        {
+            Ok(opened) => {
+                file = Some(opened);
+                break;
+            }
+            Err(err) if err.raw_os_error() == Some(231) => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => return Err(format!("TransparentBar IPC unavailable: {err}")),
+        }
+    }
+    let mut file = file.ok_or("TransparentBar IPC busy")?;
+    file.write_all(request.as_bytes())
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("Could not send TransparentBar IPC request: {e}"))?;
+    let mut resp = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if resp.len() + n > TB_MAX_RESPONSE_BYTES {
+                    return Err("TransparentBar IPC response too large".into());
+                }
+                resp.extend_from_slice(&buf[..n]);
+                if multi_line {
+                    if resp.ends_with(b"\nend\n") || resp == b"end\n" {
+                        break;
+                    }
+                } else if resp.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(err) if matches!(err.raw_os_error(), Some(109 | 233)) => break,
+            Err(err) => return Err(format!("Could not read TransparentBar IPC response: {err}")),
+        }
+    }
+    String::from_utf8(resp).map_err(|_| "TransparentBar IPC returned invalid UTF-8".into())
+}
+
+#[inline]
+fn target_mpv_pause(logical_pause: bool, still_image: bool) -> bool {
+    logical_pause || still_image
+}
+
+#[inline]
+fn is_playback_paused(
+    loaded: bool,
+    requested_pause: bool,
+    actual_pause: bool,
+    still_image: bool,
+) -> bool {
+    loaded && (requested_pause || (actual_pause && !still_image))
+}
+
+fn sound_button_label(audio_enabled: bool, audio_volume: u8) -> String {
+    if !audio_enabled || audio_volume == 0 {
+        "Sound: Off".to_owned()
+    } else {
+        format!("Sound: {audio_volume}%")
+    }
+}
+
+fn tray_menu_items(
+    manual_paused: bool,
+    audio_enabled: bool,
+    audio_volume: u8,
+    is_store: bool,
+) -> Vec<(usize, &'static str)> {
+    let mut items = Vec::with_capacity(6);
+    items.push((OPEN, "Open controls"));
+    items.push((PAUSE, if manual_paused { "Resume" } else { "Pause" }));
+    items.push((
+        TRAY_AUDIO,
+        if audio_enabled && audio_volume > 0 {
+            "Turn sound off"
+        } else {
+            "Turn sound on"
+        },
+    ));
+    items.push((STOP, "Stop wallpaper"));
+    if !is_store {
+        items.push((UPDATE_RELEASE, "Check for updates"));
+    }
+    items.push((EXIT, "Exit"));
+    items
+}
+
+#[derive(Clone, Debug, Default)]
+struct SlideshowClock {
+    elapsed: Duration,
+    last_tick: Option<Instant>,
+}
+
+impl SlideshowClock {
+    fn reset(&mut self) {
+        self.elapsed = Duration::ZERO;
+        self.last_tick = None;
+    }
+
+    fn record(&mut self, playing: bool, now: Instant, interval: Option<Duration>) -> bool {
+        let Some(interval) = interval else {
+            self.reset();
+            return false;
+        };
+        if !playing {
+            self.last_tick = None;
+            return false;
+        }
+        if let Some(prev) = self.last_tick {
+            self.elapsed = self
+                .elapsed
+                .saturating_add(now.saturating_duration_since(prev));
+        }
+        self.last_tick = Some(now);
+        if self.elapsed >= interval {
+            self.elapsed = Duration::ZERO;
+            self.last_tick = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn pick_next_slideshow_wallpaper(
+    pool: &[PathBuf],
+    current: Option<&Path>,
+    shuffle: bool,
+    pick_random: impl FnOnce(usize) -> usize,
+) -> Option<PathBuf> {
+    if pool.len() < 2 {
+        return None;
+    }
+    let current_idx = current.and_then(|cur| pool.iter().position(|p| p == cur));
+    if shuffle {
+        let choices = if current_idx.is_some() {
+            pool.len() - 1
+        } else {
+            pool.len()
+        };
+        let chosen = pick_random(choices) % choices;
+        let idx = match current_idx {
+            Some(cur) if chosen >= cur => chosen + 1,
+            _ => chosen,
+        };
+        pool.get(idx).cloned()
+    } else {
+        let idx = current_idx.map_or(0, |cur| (cur + 1) % pool.len());
+        pool.get(idx).cloned()
+    }
+}
+
+fn random_index(bound: usize) -> usize {
+    if bound <= 1 {
+        return 0;
+    }
+    let mut bytes = [0u8; 8];
+    if crate::update::random_bytes(&mut bytes).is_ok() {
+        (u64::from_le_bytes(bytes) as usize) % bound
+    } else {
+        0
+    }
+}
 
 fn parse_hex_color(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
@@ -941,6 +1199,7 @@ struct Playback {
     surface: Surface,
     path: PathBuf,
     audio_enabled: bool,
+    audio_volume: u8,
     specs: PlaybackSpecs,
 }
 struct Dormant {
@@ -1101,8 +1360,10 @@ struct App {
     occluding_buf: Vec<(Rect, bool)>,
     timer_interval_ms: u32,
     wts_tick: u8,
-    status_cache: std::cell::RefCell<(String, &'static str, &'static str, Option<bool>)>,
+    status_cache: std::cell::RefCell<(String, &'static str, String, Option<bool>)>,
     status_dirty: std::cell::Cell<bool>,
+    slideshow_clock: SlideshowClock,
+    last_folder_sync: Option<Instant>,
     page: usize,
     tab: visuals::Tab,
     thumbnail_pending: Option<PathBuf>,
@@ -1219,7 +1480,12 @@ impl App {
         for display in &mut self.displays {
             if let Some(playback) = &mut display.playback {
                 let enabled = self.settings.audio_enabled
+                    && self.settings.audio_volume > 0
                     && self.audio_monitor.as_ref() == Some(&display.monitor);
+                if playback.audio_volume != self.settings.audio_volume {
+                    playback.player.set_volume(self.settings.audio_volume)?;
+                    playback.audio_volume = self.settings.audio_volume;
+                }
                 if playback.audio_enabled != enabled {
                     playback.player.set_audio(enabled)?;
                     playback.audio_enabled = enabled;
@@ -1366,6 +1632,9 @@ impl App {
             self.request_thumbnails();
         }
         self.update_status();
+        if error.is_none() {
+            self.maybe_advance_slideshow()?;
+        }
         if let Some(error) = error {
             return Err(error);
         }
@@ -1413,7 +1682,7 @@ impl App {
         } else if id == PAUSE {
             self.status_cache.borrow_mut().1 = "";
         } else if id == visuals::AUDIO {
-            self.status_cache.borrow_mut().2 = "";
+            self.status_cache.borrow_mut().2.clear();
         }
         let text = wide(text);
         // SAFETY: synchronous native text copy into owned control.
@@ -1601,6 +1870,18 @@ impl App {
                     w!("BUTTON"),
                     "Pause on battery",
                     BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+                ),
+                (
+                    visuals::BATTERY_MODE,
+                    w!("BUTTON"),
+                    "Always",
+                    BS_OWNERDRAW as u32 | WS_TABSTOP.0,
+                ),
+                (
+                    visuals::SLIDESHOW,
+                    w!("BUTTON"),
+                    "Slideshow: Off",
+                    BS_OWNERDRAW as u32 | WS_TABSTOP.0,
                 ),
                 (
                     STARTUP,
@@ -1926,6 +2207,15 @@ impl App {
                 WPARAM(self.settings.pause_battery as usize),
                 LPARAM(0),
             );
+            self.text(
+                visuals::BATTERY_MODE,
+                self.settings.battery_pause().mode_label(),
+            );
+            let _ = EnableWindow(
+                self.control(visuals::BATTERY_MODE),
+                self.settings.pause_battery,
+            );
+            self.text(visuals::SLIDESHOW, self.settings.slideshow.label());
             SendMessageW(
                 self.control(visuals::ACRYLIC),
                 BM_SETCHECK,
@@ -3505,7 +3795,8 @@ impl App {
             return self.open_website(TRANSPARENT_BAR_URL);
         };
         let mut tb_hwnd = find_transparentbar_window(&exe);
-        if tb_hwnd.is_none() {
+        let spawned = tb_hwnd.is_none();
+        if spawned {
             let mut cmd = std::process::Command::new(&exe);
             if let Some(dir) = exe.parent()
                 && !dir.as_os_str().is_empty()
@@ -3514,12 +3805,49 @@ impl App {
             }
             cmd.spawn()
                 .map_err(|e| format!("Could not launch TransparentBar: {e}"))?;
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if tb_hwnd.is_none() {
+                    tb_hwnd = find_transparentbar_window(&exe);
+                }
+                if tb_hwnd.is_some() && query_transparentbar_pipe("LIST\n", true).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
         let mut anchor = RECT::default();
         // SAFETY: read-only screen bounds of owned button child.
         unsafe {
             GetWindowRect(self.control(visuals::TRANSPARENT_BAR), &mut anchor)
                 .map_err(native_error)?;
+        }
+        if tb_hwnd.is_some()
+            && let Ok(raw_list) = query_transparentbar_pipe("LIST\n", true)
+            && let Ok(dynamic_items) = parse_dynamic_menu(&raw_list)
+        {
+            let entries: Vec<crate::tray::MenuEntry<'_>> = dynamic_items
+                .iter()
+                .map(|item| crate::tray::MenuEntry {
+                    id: item.id,
+                    label: item.label.as_str(),
+                    checked: item.checked,
+                    separator_before: item.separator_before,
+                })
+                .collect();
+            let chosen = crate::tray::menu_at(self.hwnd, anchor, &entries)?;
+            if chosen == 0 {
+                return Ok(());
+            }
+            let reply = query_transparentbar_pipe(&format!("EXEC\t{chosen}\n"), false)?;
+            let line = reply.lines().next().unwrap_or("");
+            if line == "ok" || line == "quit" {
+                return Ok(());
+            }
+            if let Some(msg) = line.strip_prefix("err\t") {
+                return Err(format!("TransparentBar: {msg}"));
+            }
+            return Err("TransparentBar did not acknowledge the selected action.".into());
         }
         let entries = transparentbar_menu_entries();
         let chosen = crate::tray::menu_at(self.hwnd, anchor, &entries)?;
@@ -3535,7 +3863,7 @@ impl App {
         let Some(hwnd) = tb_hwnd else {
             return Err("TransparentBar is still starting. Click again in a moment.".into());
         };
-        // SAFETY: verified TransparentBar.Window handles WM_COMMAND ids directly on its UI loop.
+        // SAFETY: legacy fallback for pre-v0.2.8 TransparentBar installs without IPC pipe.
         unsafe {
             let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(chosen), LPARAM(0));
         }
@@ -3559,6 +3887,97 @@ impl App {
         visuals::remove_thumbnail(path);
         self.request_thumbnails();
         self.refresh_library()
+    }
+    fn sync_imported_folders(&mut self) {
+        if !self.config_valid || (self.library.is_empty() && self.folder_roots.is_empty()) {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_folder_sync
+            .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.last_folder_sync = Some(now);
+        if crate::library::sync_folders(&mut self.library, &self.folder_roots) {
+            self.marked.retain(|p| self.library.contains(p));
+            if self
+                .selected
+                .as_ref()
+                .is_some_and(|p| !self.library.contains(p))
+            {
+                self.selected = self.library_view().first().cloned();
+            }
+            let max_page = self.library_view().len().div_ceil(9).max(1) - 1;
+            self.page = self.page.min(max_page);
+            let _ = self.save_library(&self.library);
+            let _ = self.refresh_library();
+        }
+    }
+    fn maybe_advance_slideshow(&mut self) -> Result<(), String> {
+        if self.multi_dispatch {
+            return Ok(());
+        }
+        let actively_playing = if !self.displays.is_empty() {
+            self.reasons.reason().is_none()
+                && self.displays.iter().any(|d| {
+                    d.loaded
+                        && d.playback.is_some()
+                        && !d.requested_pause
+                        && d.pause_reason.is_none()
+                        && d.dormant.is_none()
+                })
+        } else {
+            self.loaded
+                && self.playback.is_some()
+                && !self.requested_pause
+                && self.reasons.reason().is_none()
+                && self.dormant.is_none()
+        };
+        if !self.slideshow_clock.record(
+            actively_playing,
+            Instant::now(),
+            self.settings.slideshow.interval(),
+        ) {
+            return Ok(());
+        }
+        let filtered_pool: Vec<PathBuf> = self
+            .library_view()
+            .into_iter()
+            .filter(|p| p.is_file())
+            .collect();
+        let pool = if filtered_pool.len() >= 2 {
+            filtered_pool
+        } else {
+            self.library
+                .iter()
+                .filter(|p| p.is_file())
+                .cloned()
+                .collect()
+        };
+        let current = self
+            .playback
+            .as_ref()
+            .map(|p| p.path.as_path())
+            .or_else(|| {
+                self.displays
+                    .iter()
+                    .find_map(|d| d.playback.as_ref().map(|p| p.path.as_path()))
+            })
+            .or(self.settings.path.as_deref());
+        let Some(next) = pick_next_slideshow_wallpaper(
+            &pool,
+            current,
+            self.settings.slideshow.is_shuffle(),
+            random_index,
+        ) else {
+            return Ok(());
+        };
+        self.selected = Some(next.clone());
+        self.dormant = None;
+        self.resume_position = 0.0;
+        self.start_path(&next)
     }
     fn show(&mut self) {
         set_background_efficiency(false);
@@ -3608,35 +4027,17 @@ impl App {
         {
             crate::update_popup::show(self.hwnd, ACTION, tag);
         }
+        self.sync_imported_folders();
         self.request_thumbnails();
     }
     fn tray_menu(&mut self, anchor: WPARAM) -> Result<bool, String> {
-        let id = crate::tray::popup(
-            self.hwnd,
-            anchor,
-            &[
-                (OPEN, "Open controls"),
-                (
-                    PAUSE,
-                    if self.reasons.manual {
-                        "Resume"
-                    } else {
-                        "Pause"
-                    },
-                ),
-                (
-                    visuals::AUDIO,
-                    if self.settings.audio_enabled {
-                        "Turn sound off"
-                    } else {
-                        "Turn sound on"
-                    },
-                ),
-                (STOP, "Stop wallpaper"),
-                (UPDATE_RELEASE, "Check for updates"),
-                (EXIT, "Exit"),
-            ],
-        )?;
+        let items = tray_menu_items(
+            self.reasons.manual,
+            self.settings.audio_enabled,
+            self.settings.audio_volume,
+            cfg!(feature = "store"),
+        );
+        let id = crate::tray::popup(self.hwnd, anchor, &items)?;
         self.action(id, 0)
     }
     fn release_playback(&mut self) {
@@ -3668,6 +4069,7 @@ impl App {
             .ok_or("Select a wallpaper file first")?;
         self.dormant = None;
         self.resume_position = 0.0;
+        self.slideshow_clock.reset();
         self.start_path(&path)
     }
     fn start_path(&mut self, source: &Path) -> Result<(), String> {
@@ -3822,14 +4224,17 @@ impl App {
     ) -> Result<(), String> {
         let rect = self.screen().rect;
         let monitor_name = self.screen().name.clone();
-        let audio_enabled = self.display_audio();
+        let audio_enabled = self.display_audio() && self.settings.audio_volume > 0;
+        let audio_volume = self.settings.audio_volume;
         let request;
         if let Some(playback) = &mut self.playback {
             playback.surface.place(rect)?;
             playback.player.pause(true)?;
             let _ = playback.player.poll();
+            playback.player.set_volume(audio_volume)?;
             playback.player.set_audio(audio_enabled)?;
             playback.audio_enabled = audio_enabled;
+            playback.audio_volume = audio_volume;
             playback.specs = PlaybackSpecs::default();
             request = playback.player.load(&prepared.path)?;
             playback.path = path;
@@ -3853,6 +4258,7 @@ impl App {
                 },
             )?;
             player.pause(true)?;
+            player.set_volume(audio_volume)?;
             player.set_audio(audio_enabled)?;
             request = player.load(&prepared.path)?;
             self.playback = Some(Playback {
@@ -3860,6 +4266,7 @@ impl App {
                 surface,
                 path,
                 audio_enabled,
+                audio_volume,
                 specs: PlaybackSpecs::default(),
             });
         }
@@ -3937,7 +4344,13 @@ impl App {
             if !self.multi_dispatch {
                 let mut status = SYSTEM_POWER_STATUS::default();
                 if GetSystemPowerStatus(&mut status).is_ok() {
-                    self.reasons.battery = self.settings.pause_battery && status.ACLineStatus == 0;
+                    let mode = self.settings.battery_pause();
+                    let on_battery = status.ACLineStatus == 0;
+                    let saver_on = status.SystemStatusFlag != 0;
+                    self.reasons.battery_saver = mode == crate::core::BatteryPause::SaverOnly
+                        && mode.should_pause(on_battery, saver_on);
+                    self.reasons.battery = mode == crate::core::BatteryPause::Always
+                        && mode.should_pause(on_battery, saver_on);
                 }
                 self.reasons.remote = GetSystemMetrics(SM_REMOTESESSION) != 0;
                 if self.wts_tick == 0 || self.reasons.remote || self.reasons.disconnected {
@@ -4042,12 +4455,15 @@ impl App {
         self.prepared()?;
         self.events()?;
         let paused = self.reasons.reason().is_some();
+        let still_image = self.playback.as_ref().is_some_and(|p| p.specs.still_image);
         if self.loaded && self.requested_pause != paused {
             if !paused && let Some((due, _, _)) = &mut self.prepared_waiting {
                 *due = Instant::now() + Duration::from_secs(2);
             }
             if let Some(playback) = &self.playback {
-                playback.player.pause(paused)?;
+                playback
+                    .player
+                    .pause(target_mpv_pause(paused, still_image))?;
             }
             self.requested_pause = paused;
         }
@@ -4181,6 +4597,7 @@ impl App {
         }
         self.request_thumbnails();
         self.update_status();
+        self.maybe_advance_slideshow()?;
         if self.playback.is_none()
             && self.dormant.is_none()
             && self.preparation.is_none()
@@ -4280,8 +4697,6 @@ impl App {
             playback.player.seek(self.resume_position)?;
             self.resume_position = 0.0;
         }
-        let source_fps = effective_source_fps(self.playback_info.as_ref(), playback);
-        playback.player.set_fps(self.settings.fps, source_fps)?;
         let info_path = self
             .playback_info
             .as_ref()
@@ -4289,8 +4704,14 @@ impl App {
             .unwrap_or_else(|| playback.path.clone());
         let (width, height, specs) =
             read_playback_specs(&playback.player, &playback.path, &info_path);
+        let source_fps = effective_source_fps(self.playback_info.as_ref(), playback);
+        if !specs.still_image {
+            playback.player.set_fps(self.settings.fps, source_fps)?;
+        }
         let paused = self.reasons.reason().is_some();
-        playback.player.pause(paused)?;
+        playback
+            .player
+            .pause(target_mpv_pause(paused, specs.still_image))?;
         self.requested_pause = paused;
         playback.surface.show();
         crate::clock_widget::sync_zorder();
@@ -4405,7 +4826,9 @@ impl App {
                 .displays
                 .iter()
                 .filter(|d| {
-                    (d.loaded && (d.requested_pause || d.actual_pause)) || d.dormant.is_some()
+                    let still = d.playback.as_ref().is_some_and(|p| p.specs.still_image);
+                    is_playback_paused(d.loaded, d.requested_pause, d.actual_pause, still)
+                        || d.dormant.is_some()
                 })
                 .count();
             let loading = self
@@ -4438,14 +4861,14 @@ impl App {
             } else {
                 String::new()
             };
+            let sound_status = if self.settings.audio_enabled && self.settings.audio_volume > 0 {
+                format!("{}% (one display)", self.settings.audio_volume)
+            } else {
+                "Off".to_owned()
+            };
             let line1 = format!(
-                "{} playing, {paused} paused, {loading} loading, {waiting} waiting.{limit_note} Sound: {}. {reason}.{preparation}",
+                "{} playing, {paused} paused, {loading} loading, {waiting} waiting.{limit_note} Sound: {sound_status}. {reason}.{preparation}",
                 ready.saturating_sub(paused),
-                if self.settings.audio_enabled {
-                    "On (one display)"
-                } else {
-                    "Off"
-                }
             );
             match spec_line {
                 Some(line2) => format!("{line1}\r\n{line2}"),
@@ -4472,16 +4895,17 @@ impl App {
             "Loading media...".into()
         } else if let Some(reason) = self.reasons.reason() {
             reason.into()
-        } else if self.actual_pause {
+        } else if self.actual_pause && !self.playback.as_ref().is_some_and(|p| p.specs.still_image)
+        {
             "Resuming playback...".into()
         } else {
+            let sound_status = if self.settings.audio_enabled && self.settings.audio_volume > 0 {
+                format!("{}%", self.settings.audio_volume)
+            } else {
+                "Off".to_owned()
+            };
             let line1 = format!(
-                "Sound: {}. Auto-pause: {}.",
-                if self.settings.audio_enabled {
-                    "On"
-                } else {
-                    "Off"
-                },
+                "Sound: {sound_status}. Auto-pause: {}.",
                 if self.settings.pause_fullscreen {
                     "On"
                 } else {
@@ -4513,13 +4937,9 @@ impl App {
             self.text(PAUSE, label);
             self.status_cache.borrow_mut().1 = label;
         }
-        let sound = if self.settings.audio_enabled {
-            "Sound: On"
-        } else {
-            "Sound: Off"
-        };
+        let sound = sound_button_label(self.settings.audio_enabled, self.settings.audio_volume);
         if self.status_cache.borrow().2 != sound {
-            self.text(visuals::AUDIO, sound);
+            self.text(visuals::AUDIO, &sound);
             self.status_cache.borrow_mut().2 = sound;
         }
         let active = self.playback.is_some()
@@ -4672,6 +5092,7 @@ impl App {
         for display in &self.displays {
             if display.loaded
                 && let Some(playback) = &display.playback
+                && !playback.specs.still_image
             {
                 playback.player.set_fps(
                     fps,
@@ -4681,6 +5102,7 @@ impl App {
         }
         if self.loaded
             && let Some(playback) = &self.playback
+            && !playback.specs.still_image
         {
             let source_fps = effective_source_fps(self.playback_info.as_ref(), playback);
             playback.player.set_fps(fps, source_fps)?;
@@ -4931,15 +5353,70 @@ impl App {
                 self.tick()?;
             }
             visuals::AUDIO => {
-                let old = self.settings.audio_enabled;
-                let enabled = !old;
-                self.settings.audio_enabled = enabled;
+                let labels: Vec<String> = crate::core::VOLUME_OPTIONS
+                    .iter()
+                    .map(|&v| {
+                        if v == 0 {
+                            "Off (Muted)".to_owned()
+                        } else {
+                            format!("{v}%")
+                        }
+                    })
+                    .collect();
+                let selected = if !self.settings.audio_enabled || self.settings.audio_volume == 0 {
+                    0
+                } else {
+                    crate::core::VOLUME_OPTIONS
+                        .iter()
+                        .position(|&v| v == self.settings.audio_volume)
+                        .unwrap_or(crate::core::VOLUME_OPTIONS.len() - 1)
+                };
+                if let Some(index) = self.selector(visuals::AUDIO, &labels, selected)?
+                    && let Some(&vol) = crate::core::VOLUME_OPTIONS.get(index)
+                {
+                    let old_enabled = self.settings.audio_enabled;
+                    let old_vol = self.settings.audio_volume;
+                    if vol == 0 {
+                        self.settings.audio_enabled = false;
+                    } else {
+                        self.settings.audio_enabled = true;
+                        self.settings.audio_volume = vol;
+                    }
+                    if let Err(error) = self.save() {
+                        self.settings.audio_enabled = old_enabled;
+                        self.settings.audio_volume = old_vol;
+                        return Err(error);
+                    }
+                    let active = self.settings.audio_enabled && self.settings.audio_volume > 0;
+                    if let Some(playback) = &mut self.playback {
+                        playback.player.set_volume(self.settings.audio_volume)?;
+                        playback.audio_volume = self.settings.audio_volume;
+                        playback.player.set_audio(active)?;
+                        playback.audio_enabled = active;
+                    }
+                    self.sync_audio()?;
+                    self.update_status();
+                }
+            }
+            TRAY_AUDIO => {
+                let old_enabled = self.settings.audio_enabled;
+                let old_vol = self.settings.audio_volume;
+                let turning_on = !old_enabled || old_vol == 0;
+                self.settings.audio_enabled = turning_on;
+                if turning_on && self.settings.audio_volume == 0 {
+                    self.settings.audio_volume = 100;
+                }
                 if let Err(error) = self.save() {
-                    self.settings.audio_enabled = old;
+                    self.settings.audio_enabled = old_enabled;
+                    self.settings.audio_volume = old_vol;
                     return Err(error);
                 }
-                if let Some(playback) = &self.playback {
-                    playback.player.set_audio(enabled)?;
+                let active = self.settings.audio_enabled && self.settings.audio_volume > 0;
+                if let Some(playback) = &mut self.playback {
+                    playback.player.set_volume(self.settings.audio_volume)?;
+                    playback.audio_volume = self.settings.audio_volume;
+                    playback.player.set_audio(active)?;
+                    playback.audio_enabled = active;
                 }
                 self.sync_audio()?;
                 self.update_status();
@@ -5091,8 +5568,60 @@ impl App {
                 self.settings.pause_battery = unsafe {
                     SendMessageW(self.control(BATTERY), BM_GETCHECK, WPARAM(0), LPARAM(0)).0
                 } == BST_CHECKED.0 as isize;
+                let _ = unsafe {
+                    EnableWindow(
+                        self.control(visuals::BATTERY_MODE),
+                        self.settings.pause_battery,
+                    )
+                };
+                self.text(
+                    visuals::BATTERY_MODE,
+                    self.settings.battery_pause().mode_label(),
+                );
                 self.save()?;
                 self.tick()?;
+            }
+            visuals::BATTERY_MODE => {
+                let labels = [
+                    "Always (on battery)".to_owned(),
+                    "Battery Saver only".to_owned(),
+                ];
+                let selected = usize::from(self.settings.battery_saver_only);
+                if let Some(index) = self.selector(visuals::BATTERY_MODE, &labels, selected)? {
+                    let old = self.settings.battery_saver_only;
+                    self.settings.battery_saver_only = index == 1;
+                    if let Err(error) = self.save() {
+                        self.settings.battery_saver_only = old;
+                        return Err(error);
+                    }
+                    self.text(
+                        visuals::BATTERY_MODE,
+                        self.settings.battery_pause().mode_label(),
+                    );
+                    self.tick()?;
+                }
+            }
+            visuals::SLIDESHOW => {
+                let labels: Vec<String> = crate::core::SLIDESHOW_OPTIONS
+                    .iter()
+                    .map(|mode| mode.option_label().to_owned())
+                    .collect();
+                let selected = crate::core::SLIDESHOW_OPTIONS
+                    .iter()
+                    .position(|mode| *mode == self.settings.slideshow)
+                    .unwrap_or(0);
+                if let Some(index) = self.selector(visuals::SLIDESHOW, &labels, selected)?
+                    && let Some(&mode) = crate::core::SLIDESHOW_OPTIONS.get(index)
+                {
+                    let old = self.settings.slideshow;
+                    self.settings.slideshow = mode;
+                    if let Err(error) = self.save() {
+                        self.settings.slideshow = old;
+                        return Err(error);
+                    }
+                    self.slideshow_clock.reset();
+                    self.text(visuals::SLIDESHOW, mode.label());
+                }
             }
             STARTUP => {
                 let enabled = unsafe {
@@ -6143,8 +6672,10 @@ pub fn run() -> Result<(), String> {
             occluding_buf: Vec::new(),
             timer_interval_ms: 0,
             wts_tick: 0,
-            status_cache: std::cell::RefCell::new((String::new(), "", "", None)),
+            status_cache: std::cell::RefCell::new((String::new(), "", String::new(), None)),
             status_dirty: std::cell::Cell::new(false),
+            slideshow_clock: SlideshowClock::default(),
+            last_folder_sync: None,
             page: 0,
             tab: visuals::Tab::Library,
             thumbnail_pending: None,
@@ -6185,7 +6716,11 @@ pub fn run() -> Result<(), String> {
         if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
             app.set_error(format!("Session notifications are unavailable: {e}"));
         }
-        for guid in [&GUID_SESSION_DISPLAY_STATUS, &GUID_ACDC_POWER_SOURCE] {
+        for guid in [
+            &GUID_SESSION_DISPLAY_STATUS,
+            &GUID_ACDC_POWER_SOURCE,
+            &POWER_SAVING_STATUS_GUID,
+        ] {
             match RegisterPowerSettingNotification(hwnd, guid, DEVICE_NOTIFY_WINDOW_HANDLE) {
                 Ok(handle) => app.power.push(handle),
                 Err(e) => app.set_error(format!("Power notifications are unavailable: {e}")),
@@ -7194,7 +7729,9 @@ unsafe extern "system" fn window_proc(
                                 std::ptr::read_unaligned(setting.Data.as_ptr().cast::<u32>());
                             if setting.PowerSetting == GUID_SESSION_DISPLAY_STATUS {
                                 post(POWER, WPARAM(2), LPARAM(value as isize));
-                            } else if setting.PowerSetting == GUID_ACDC_POWER_SOURCE {
+                            } else if setting.PowerSetting == GUID_ACDC_POWER_SOURCE
+                                || setting.PowerSetting == POWER_SAVING_STATUS_GUID
+                            {
                                 post(POWER, WPARAM(1), LPARAM(0));
                             }
                         }
@@ -7353,8 +7890,10 @@ mod tests {
             occluding_buf: Vec::new(),
             timer_interval_ms: 0,
             wts_tick: 0,
-            status_cache: std::cell::RefCell::new((String::new(), "", "", None)),
+            status_cache: std::cell::RefCell::new((String::new(), "", String::new(), None)),
             status_dirty: std::cell::Cell::new(false),
+            slideshow_clock: SlideshowClock::default(),
+            last_folder_sync: None,
             page: 0,
             tab: visuals::Tab::Library,
             thumbnail_pending: None,
@@ -8534,6 +9073,7 @@ mod tests {
             surface,
             path: source.clone(),
             audio_enabled: false,
+            audio_volume: 100,
             specs: PlaybackSpecs::default(),
         });
         let original = || crate::cache::Prepared {
@@ -8829,8 +9369,10 @@ mod tests {
             occluding_buf: Vec::new(),
             timer_interval_ms: 0,
             wts_tick: 0,
-            status_cache: std::cell::RefCell::new((String::new(), "", "", None)),
+            status_cache: std::cell::RefCell::new((String::new(), "", String::new(), None)),
             status_dirty: std::cell::Cell::new(false),
+            slideshow_clock: SlideshowClock::default(),
+            last_folder_sync: None,
             page: 0,
             tab: visuals::Tab::Library,
             thumbnail_pending: None,
@@ -10356,5 +10898,124 @@ mod tests {
         assert!(is_disallowed_queued_pointer_msg(WM_MEASUREITEM));
         assert!(!is_disallowed_queued_pointer_msg(WM_PAINT));
         assert!(!is_disallowed_queued_pointer_msg(ACTION));
+    }
+
+    #[test]
+    fn store_tray_menu_omits_update_check_item() {
+        let standard = tray_menu_items(false, false, 100, false);
+        assert!(standard.iter().any(|(id, _)| *id == UPDATE_RELEASE));
+        assert!(
+            standard
+                .iter()
+                .any(|(id, label)| *id == TRAY_AUDIO && *label == "Turn sound on")
+        );
+
+        let store = tray_menu_items(true, true, 50, true);
+        assert!(!store.iter().any(|(id, _)| *id == UPDATE_RELEASE));
+        assert!(
+            store
+                .iter()
+                .any(|(id, label)| *id == PAUSE && *label == "Resume")
+        );
+        assert!(
+            store
+                .iter()
+                .any(|(id, label)| *id == TRAY_AUDIO && *label == "Turn sound off")
+        );
+    }
+
+    #[test]
+    fn dynamic_transparentbar_menu_parses_strips_mnemonics_and_rejects_malformed() {
+        let wire = "v1\n12\t1\t0\tPaus&e transparency\n11\t0\t0\tSolid on &maximized window\n1\t1\t1\tRun at &sign-in\n3\t0\t1\tE&xit\nend\n";
+        let items = parse_dynamic_menu(wire).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].id, 12);
+        assert!(items[0].checked);
+        assert!(!items[0].separator_before);
+        assert_eq!(items[0].label, "Pause transparency");
+        assert_eq!(items[1].label, "Solid on maximized window");
+        assert!(items[2].separator_before);
+        assert_eq!(items[3].label, "Exit");
+        assert_eq!(strip_win32_mnemonic("Save && &Quit"), "Save & Quit");
+
+        for bad in [
+            "",
+            "v2\n1\t0\t0\tItem\nend\n",
+            "v1\nend\n",
+            "v1\n0\t0\t0\tZero\nend\n",
+            "v1\n1\t2\t0\tBadCheck\nend\n",
+            "v1\n1\t0\t2\tBadSep\nend\n",
+            "v1\n1\t0\t0\t& \nend\n",
+            "v1\n1\t0\t0\tDup\n1\t0\t0\tDup2\nend\n",
+            "v1\n1\t0\t0\tCtrl\x07Char\nend\n",
+        ] {
+            assert!(parse_dynamic_menu(bad).is_err(), "accepted {bad:?}");
+        }
+        let oversized = format!("v1\n1\t0\t0\t{}\nend\n", "x".repeat(TB_MAX_RESPONSE_BYTES));
+        assert!(parse_dynamic_menu(&oversized).is_err());
+    }
+
+    #[test]
+    fn still_image_pauses_mpv_transport_without_reporting_paused_status() {
+        assert!(target_mpv_pause(false, true));
+        assert!(target_mpv_pause(true, true));
+        assert!(!target_mpv_pause(false, false));
+        assert!(target_mpv_pause(true, false));
+
+        // Still image logically playing (requested_pause=false, actual_pause=true) is NOT paused in UI.
+        assert!(!is_playback_paused(true, false, true, true));
+        // Still image explicitly paused by user/auto-pause IS paused.
+        assert!(is_playback_paused(true, true, true, true));
+        // Video with actual_pause=true IS paused / resuming.
+        assert!(is_playback_paused(true, false, true, false));
+        assert!(!is_playback_paused(true, false, false, false));
+    }
+
+    #[test]
+    fn slideshow_clock_pauses_when_inactive_and_picker_avoids_repeats() {
+        let mut clock = SlideshowClock::default();
+        let base = Instant::now();
+        let interval = Some(Duration::from_secs(300));
+        assert!(!clock.record(true, base, interval));
+        assert!(!clock.record(true, base + Duration::from_secs(180), interval));
+        // Paused for 2 hours must NOT advance elapsed time or fire immediately on resume.
+        assert!(!clock.record(false, base + Duration::from_secs(7200), interval));
+        assert!(!clock.record(true, base + Duration::from_secs(7205), interval));
+        // Another 120s of active playback completes the remaining 120s of 300s interval.
+        assert!(clock.record(true, base + Duration::from_secs(7325), interval));
+
+        let pool = [
+            PathBuf::from(r"C:\w\a.mp4"),
+            PathBuf::from(r"C:\w\b.mp4"),
+            PathBuf::from(r"C:\w\c.mp4"),
+        ];
+        assert_eq!(
+            pick_next_slideshow_wallpaper(&pool, Some(&pool[0]), false, |_| 0),
+            Some(pool[1].clone())
+        );
+        assert_eq!(
+            pick_next_slideshow_wallpaper(&pool, Some(&pool[2]), false, |_| 0),
+            Some(pool[0].clone())
+        );
+        // Shuffle must never repeat the currently playing wallpaper for any random index.
+        for cur in 0..pool.len() {
+            for r in 0..5 {
+                let picked =
+                    pick_next_slideshow_wallpaper(&pool, Some(&pool[cur]), true, |_| r).unwrap();
+                assert_ne!(picked, pool[cur]);
+            }
+        }
+        assert_eq!(
+            pick_next_slideshow_wallpaper(&pool[..1], Some(&pool[0]), false, |_| 0),
+            None
+        );
+    }
+
+    #[test]
+    fn sound_button_label_formats_muted_and_percent_levels() {
+        assert_eq!(sound_button_label(false, 100), "Sound: Off");
+        assert_eq!(sound_button_label(true, 0), "Sound: Off");
+        assert_eq!(sound_button_label(true, 50), "Sound: 50%");
+        assert_eq!(sound_button_label(true, 100), "Sound: 100%");
     }
 }

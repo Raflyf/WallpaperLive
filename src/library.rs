@@ -180,6 +180,59 @@ pub fn folders(paths: &[PathBuf]) -> Vec<PathBuf> {
     folders.into_values().collect()
 }
 
+fn drive_root_available(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return false;
+    }
+    let root_wide: [u16; 4] = [u16::from(bytes[0]), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: static NUL-terminated drive root; read-only drive type query.
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_wide.as_ptr())) };
+    matches!(drive_type, 2 | 3 | 5) && Path::new(&text[..3]).exists()
+}
+
+/// Prunes entries whose files were deleted on mounted drives and appends new live media
+/// discovered inside imported `roots`, preserving order and enforcing `MAX_FILES`.
+/// Returns `true` if `files` changed.
+pub fn sync_folders(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> bool {
+    let before_len = files.len();
+    files.retain(|path| path.is_file() || !drive_root_available(path));
+    let mut changed = files.len() != before_len;
+
+    if roots.is_empty() || files.len() >= MAX_FILES {
+        return changed;
+    }
+    let mut seen: HashSet<String> = files.iter().map(|path| key(path)).collect();
+    for root in roots {
+        if files.len() >= MAX_FILES {
+            break;
+        }
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(discovered) = scan_folder(root) else {
+            continue;
+        };
+        for file in discovered {
+            if files.len() >= MAX_FILES {
+                break;
+            }
+            if seen.insert(key(&file)) {
+                files.push(file);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 pub fn decode(text: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let mut lines = text.lines();
     let version = lines.next().ok_or("Library is empty or invalid")?;
@@ -356,5 +409,39 @@ mod tests {
         );
         assert!(oversized.join("4096.mp4").is_file());
         // Fixtures are retained under scratch; this test never removes original files.
+    }
+
+    #[test]
+    fn sync_folders_discovers_new_files_and_prunes_deleted_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "wl-sync-folders-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let kept = root.join("kept.mp4");
+        let added = root.join("added.mp4");
+        let missing = root.join("deleted.mp4");
+        fs::write(&kept, b"kept").unwrap();
+        let canonical_kept = validate_media(&kept).unwrap();
+        let mut files = vec![canonical_kept.clone(), missing];
+        let roots = vec![root.clone()];
+
+        // First sync prunes missing entry (same mounted drive) without inventing new files.
+        assert!(sync_folders(&mut files, &roots));
+        assert_eq!(files, vec![canonical_kept.clone()]);
+        assert!(!sync_folders(&mut files, &roots));
+
+        // Adding a new live file in the tracked root is discovered automatically.
+        fs::write(&added, b"new").unwrap();
+        let canonical_added = validate_media(&added).unwrap();
+        assert!(sync_folders(&mut files, &roots));
+        assert_eq!(files, vec![canonical_kept, canonical_added]);
+        assert!(!sync_folders(&mut files, &roots));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

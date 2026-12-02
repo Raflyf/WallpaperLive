@@ -15,6 +15,28 @@ Release history for WallpaperLive. Each version describes its own changes; older
 
 ---
 
+## v0.2.7
+
+### Added
+
+- **Dynamic TransparentBar controller (per-user Named Pipe IPC):** Replaced the hardcoded static TransparentBar dropdown with live discovery and command execution over TransparentBar's secured per-user `v1` Named Pipe (`\\.\pipe\Raflyf.TransparentBar.Menu.v1`), so **Open TransparentBar** renders TransparentBar's real-time menu items and check states (including `Pause transparency`, `Solid on maximized window`, `Check updates at launch`, and future options) inside WallpaperLive's dark Acrylic dropdown, with graceful fallback to the legacy menu on pre-`v0.2.8` TransparentBar installs.
+- **Volume % control:** Upgraded the Library sidebar **Sound** control into a compact Acrylic selector (`Off (Muted)`, `15%`, `30%`, `50%`, `75%`, `100%`) backed by `libmpv`'s `volume` property and persisted in `settings.ini`, while keeping the tray menu's one-click `Turn sound on/off` toggle preserving the selected volume level.
+- **Auto-cycle Slideshow playlist:** Added a **Slideshow** selector in Settings (`Off`, `Every 5 min`, `Every 15 min`, `Every 30 min`, `Every 1 hour` in sequential or CSPRNG shuffle order without back-to-back repeats). Slideshow elapsed time advances strictly while wallpaper playback is active and never switches during manual or automatic pauses.
+- **Battery Saver only auto-pause mode:** Added a companion selector beside **Pause on battery** (`Always (on battery)` vs `Battery Saver only` via `SYSTEM_POWER_STATUS.SystemStatusFlag` and instant `GUID_POWER_SAVING_STATUS` notifications) so laptop users can keep wallpapers running on normal battery and auto-pause only when Windows Battery Saver activates.
+- **Auto-sync imported folders & missing-file cleanup:** Opening the panel now runs a lightweight rate-limited sync (`library::sync_folders`) that discovers newly added media inside tracked `Add folder` roots and prunes deleted files on mounted drives (preserving entries on temporarily unplugged removable drives) with zero background cost while hidden in tray.
+
+### Fixed & Performance
+
+- **Still-image zero-idle-GPU optimization:** Static images (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`) now skip `lavfi` FPS filtering and keep `libmpv`'s playback transport paused once the frame is displayed while reporting active status in the UI, eliminating unnecessary GPU wakeups on still wallpapers.
+- **Microsoft Store tray menu compliance:** Hidden the redundant `Check for updates` entry from the system tray menu on `--features store` builds so updates remain managed exclusively by the Microsoft Store.
+
+### Verification and limits
+
+- Update application, manifest, and WiX/MSIX installer metadata to `0.2.7`.
+- Release v0.2.7 publishes `wallpaperlivesetup-v0.2.7.msi` and `SHA256SUMS.txt` via the GitHub Actions Release workflow.
+
+---
+
 ## v0.2.6
 
 ### Performance

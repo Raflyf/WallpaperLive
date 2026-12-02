@@ -97,6 +97,8 @@ pub const DECODER_NOW: usize = 176;
 pub const DECODER_DISMISS: usize = 177;
 pub const QUALITY: usize = 178;
 pub const GPU_PREF: usize = 179;
+pub const SLIDESHOW: usize = 180;
+pub const BATTERY_MODE: usize = 181;
 pub const MIN_CLIENT_WIDTH: i32 = 920;
 pub const MIN_CLIENT_HEIGHT: i32 = 640;
 pub const HEADER_HEIGHT: i32 = 72;
@@ -116,9 +118,9 @@ pub fn visible_on(tab: Tab, id: usize) -> bool {
         101 | ADD_FOLDER => matches!(tab, Tab::Library | Tab::Sources),
         SOURCES_BACK | SOURCES_NOTE => tab == Tab::Sources,
         id if (SITE_BASE..SITE_BASE + 4).contains(&id) => tab == Tab::Sources,
-        107 | 108 | 121 | ACRYLIC | AUTO_UPDATES | CHECK_UPDATES | VERSION | CACHE_INFO
-        | CLEAR_CACHE | PRODUCT_WEBSITE | TRANSPARENT_BAR | SETTINGS_NOTE | SETTINGS_INFO
-        | SUPPORT | SAWERIA => tab == Tab::Settings,
+        107 | 108 | 121 | ACRYLIC | AUTO_UPDATES | BATTERY_MODE | SLIDESHOW | CHECK_UPDATES
+        | VERSION | CACHE_INFO | CLEAR_CACHE | PRODUCT_WEBSITE | TRANSPARENT_BAR
+        | SETTINGS_NOTE | SETTINGS_INFO | SUPPORT | SAWERIA => tab == Tab::Settings,
         CLOCK_ENABLE | CLOCK_LOCK | CLOCK_BEHIND_ICONS | CLOCK_24H | CLOCK_REPOSITION
         | CLOCK_RESET_POS | CLOCK_PICK_COLOR | CLOCK_HEX_EDIT | CLOCK_HEX_CONFIRM => {
             tab == Tab::Clock
@@ -190,7 +192,7 @@ pub struct Layout {
     pub caption_divider: Rect,
     pub caption_buttons: [(CaptionButton, Rect); 3],
     pub tile_rects: [Rect; 9],
-    controls: [(usize, Rect); 57],
+    controls: [(usize, Rect); 59],
 }
 impl Layout {
     pub fn new(width: i32, height: i32) -> Self {
@@ -313,7 +315,11 @@ impl Layout {
                 (102, r(side_x, apply_y, side_width, 40)),
                 (103, r(side_x, pause_y, 142, 36)),
                 (104, r(side_x + 154, pause_y, 142, 36)),
-                (107, r(content_x, 260, column_width, 38)),
+                (107, r(content_x, 260, column_width - 148, 38)),
+                (
+                    BATTERY_MODE,
+                    r(content_x + column_width - 140, 263, 140, 32),
+                ),
                 (121, r(content_x, 304, column_width, 38)),
                 (108, r(content_x, 348, column_width, 38)),
                 (ACRYLIC, r(content_x, 392, column_width, 38)),
@@ -340,6 +346,7 @@ impl Layout {
                 ),
                 (CACHE_INFO, r(resources_x, 256, column_width, 24)),
                 (CLEAR_CACHE, r(resources_x, 292, column_width, 36)),
+                (SLIDESHOW, r(resources_x, 340, column_width, 32)),
                 (GPU_PREF, r(side_x, gpu_y, side_width, 32)),
                 (FPS, r(side_x, fps_y, 142, 32)),
                 (QUALITY, r(side_x + 154, fps_y, 142, 32)),
@@ -364,7 +371,7 @@ impl Layout {
                 (SITE_BASE + 3, r(source_x, 352, source_width, 44)),
                 (SOURCES_NOTE, r(source_x, 412, source_width, 112)),
                 (SETTINGS_NOTE, settings_note),
-                (SETTINGS_INFO, r(resources_x, 344, column_width, 84)),
+                (SETTINGS_INFO, r(resources_x, 382, column_width, 50)),
             ],
         }
     }
@@ -512,6 +519,8 @@ fn control_surface(id: usize) -> (u32, u8) {
             | 121
             | ACRYLIC
             | AUTO_UPDATES
+            | BATTERY_MODE
+            | SLIDESHOW
             | CLOCK_ENABLE
             | CLOCK_LOCK
             | CLOCK_BEHIND_ICONS
@@ -4022,9 +4031,17 @@ unsafe fn draw_item_into(
         }
         let selector = matches!(
             id,
-            105 | 106 | FOLDER_FILTER | FPS | SORT | QUALITY | GPU_PREF
+            105 | 106
+                | FOLDER_FILTER
+                | FPS
+                | SORT
+                | QUALITY
+                | GPU_PREF
+                | AUDIO
+                | SLIDESHOW
+                | BATTERY_MODE
         );
-        let compact_selector = matches!(id, FPS | QUALITY);
+        let compact_selector = matches!(id, FPS | QUALITY | AUDIO | BATTERY_MODE);
         let label_color = if let Some(hc) = hc {
             if disabled {
                 hc.gray_text
@@ -4084,7 +4101,8 @@ unsafe fn draw_item_into(
                 | DT_NOPREFIX,
         );
         if selector {
-            let pen = CreatePen(PS_SOLID, s(2).max(1), rgb(MUTED));
+            let chevron_color = if disabled { DISABLED_TEXT } else { MUTED };
+            let pen = CreatePen(PS_SOLID, s(2).max(1), rgb(chevron_color));
             let old = SelectObject(dc, pen);
             let x = r.right - s(if compact_selector { 14 } else { 18 });
             let y = (r.top + r.bottom) / 2;
@@ -8933,6 +8951,16 @@ mod tests {
             assert_eq!(area(107).left, area(121).left);
             assert_eq!(area(107).left, area(ACRYLIC).left);
             assert!(area(ACRYLIC).top > area(108).bottom);
+            assert!(visible_on(Tab::Settings, BATTERY_MODE));
+            assert!(!visible_on(Tab::Library, BATTERY_MODE));
+            assert!(area(BATTERY_MODE).left > area(107).right);
+            assert_eq!(area(BATTERY_MODE).right, area(121).right);
+            assert!(visible_on(Tab::Settings, SLIDESHOW));
+            assert!(!visible_on(Tab::Library, SLIDESHOW));
+            assert_eq!(area(SLIDESHOW).left, area(CLEAR_CACHE).left);
+            assert_eq!(area(SLIDESHOW).right, area(CLEAR_CACHE).right);
+            assert!(area(SLIDESHOW).top > area(CLEAR_CACHE).bottom);
+            assert!(area(SLIDESHOW).bottom < area(SETTINGS_INFO).top);
             assert!(area(FPS).bottom + 12 <= area(AUDIO).top);
             assert_eq!(area(SOURCES_BACK).top, layout.sources_title.top);
             for id in SITE_BASE..SITE_BASE + 4 {

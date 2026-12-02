@@ -1370,6 +1370,19 @@ impl Mpv {
             )
         })
     }
+    pub fn set_volume(&self, volume: u8) -> Result<(), String> {
+        let mut level = f64::from(volume.min(100));
+        // SAFETY: MPV_FORMAT_DOUBLE=5 expects double*, copied before the async call returns.
+        self.api.check(unsafe {
+            (self.api.set)(
+                self.handle,
+                8,
+                c"volume".as_ptr(),
+                5,
+                (&mut level as *mut f64).cast(),
+            )
+        })
+    }
     pub fn set_fit(&self, fit: Fit) -> Result<(), String> {
         let mut panscan: f64 = if fit == Fit::Fill { 1.0 } else { 0.0 };
         // SAFETY: MPV_FORMAT_DOUBLE=5 expects double*, copied before the async call returns.
@@ -1663,6 +1676,30 @@ mod tests {
             assert_eq!(
                 player.property(c"mute").as_deref(),
                 Some(if enabled { "no" } else { "yes" })
+            );
+        }
+        for volume in [15u8, 50, 100] {
+            player.set_volume(volume)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let event = unsafe { &*(player.api.wait)(handle, 0.1) };
+                if event.id == 4 && event.request == 8 {
+                    player.api.check(event.error)?;
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Missing volume property reply"
+                );
+            }
+            assert_eq!(
+                player
+                    .property(c"volume")
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+                    .round() as u8,
+                volume
             );
         }
         for (name, expected) in [
