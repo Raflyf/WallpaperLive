@@ -216,9 +216,14 @@ pub fn sync_folders(
     files.retain(|path| path.is_file() || !drive_root_available(path));
     let mut changed = files.len() != before_len;
 
+    let canonical_roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| clean_directory(root).unwrap_or_else(|_| root.clone()))
+        .collect();
     let before_excluded = excluded.len();
     excluded.retain(|path| {
-        in_any_folder(path, roots) && (path.is_file() || !drive_root_available(path))
+        (in_any_folder(path, roots) || in_any_folder(path, &canonical_roots))
+            && (path.is_file() || !drive_root_available(path))
     });
     changed |= excluded.len() != before_excluded;
 

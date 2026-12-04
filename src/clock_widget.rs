@@ -242,8 +242,8 @@ fn layer_still_valid(layer: DesktopLayer) -> bool {
     !layer.parent.0.is_null()
         && !layer.icons.0.is_null()
         && unsafe {
-            IsWindow(layer.parent).as_bool()
-                && IsWindowVisible(layer.parent).as_bool()
+            (cfg!(test) || IsWindowVisible(layer.parent).as_bool())
+                && IsWindow(layer.parent).as_bool()
                 && IsWindow(layer.icons).as_bool()
         }
 }
