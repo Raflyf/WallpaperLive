@@ -87,6 +87,13 @@ unsafe extern "system" fn monitor_callback(
     BOOL(1)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Valid,
+    Adjusted,
+    Invalid,
+}
+
 pub struct Surface {
     pub hwnd: HWND,
     parent: HWND,
@@ -142,6 +149,51 @@ impl Surface {
         })
     }
     #[cfg(not(test))]
+    fn parent_covers_rect(parent: HWND, rect: Rect) -> bool {
+        let mut bounds = RECT::default();
+        // SAFETY: read-only screen bounds query on verified Explorer parent window.
+        if unsafe { GetWindowRect(parent, &mut bounds) }.is_err() {
+            return false;
+        }
+        let parent_rect = Rect {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.bottom,
+        };
+        crate::core::rect_union_covers(&[parent_rect], rect, 90)
+    }
+    #[cfg(not(test))]
+    fn workerw_in_front_of(&self) -> bool {
+        if !self.raised {
+            return false;
+        }
+        // SAFETY: read-only sibling Z-order traversal inside Progman between `icons` and `hwnd`.
+        unsafe {
+            let mut cursor = GetWindow(self.icons, GW_HWNDNEXT).unwrap_or_default();
+            let mut steps = 0usize;
+            while !cursor.0.is_null() && steps < 64 {
+                if cursor == self.hwnd {
+                    return false;
+                }
+                let mut class = [0u16; 32];
+                let len = GetClassNameW(cursor, &mut class) as usize;
+                if len == 7
+                    && class[..len]
+                        .iter()
+                        .copied()
+                        .eq("WorkerW".bytes().map(u16::from))
+                    && IsWindowVisible(cursor).as_bool()
+                {
+                    return true;
+                }
+                cursor = GetWindow(cursor, GW_HWNDNEXT).unwrap_or_default();
+                steps += 1;
+            }
+        }
+        false
+    }
+    #[cfg(not(test))]
     pub fn create(rect: Rect) -> Result<Self, String> {
         // SAFETY: Win32 discovery and window creation on GUI thread, no foreign Rust pointers stored.
         unsafe {
@@ -176,8 +228,11 @@ impl Surface {
             } else {
                 (search.worker, search.icons)
             };
-            if parent.0.is_null() || icons.0.is_null() {
+            if parent.0.is_null() || icons.0.is_null() || !IsWindowVisible(parent).as_bool() {
                 return Err("Windows wallpaper layer is unavailable".into());
+            }
+            if !Self::parent_covers_rect(parent, rect) {
+                return Err("Desktop wallpaper host is still resizing for this display".into());
             }
             let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
             let class = w!("WallpaperLive.Surface");
@@ -234,16 +289,57 @@ impl Surface {
         }
     }
     pub fn show(&self) {
-        // SAFETY: only own surface made visible, never takes foreground focus.
+        // SAFETY: only own surface made visible and placed behind desktop icons, never takes focus.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                if self.raised { self.icons } else { HWND_BOTTOM },
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
+    }
+    /// Ensures a live surface still matches `rect` in screen pixels and stays in front of
+    /// Windows' default static `WorkerW` wallpaper (behind `SHELLDLL_DefView`).
+    #[cfg(not(test))]
+    pub fn ensure_placement(&self, rect: Rect) -> Result<Placement, String> {
+        if !self.valid() || !Self::parent_covers_rect(self.parent, rect) {
+            return Ok(Placement::Invalid);
+        }
+        let mut actual = RECT::default();
+        // SAFETY: read-only screen bounds query on owned surface window.
+        let bounds_ok = unsafe { GetWindowRect(self.hwnd, &mut actual) }.is_ok()
+            && actual.left == rect.left
+            && actual.top == rect.top
+            && actual.right == rect.right
+            && actual.bottom == rect.bottom;
+        // SAFETY: read-only visibility query on owned surface window.
+        let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        if !bounds_ok || !visible || self.workerw_in_front_of() {
+            self.place(rect)?;
+            self.show();
+            return Ok(Placement::Adjusted);
+        }
+        Ok(Placement::Valid)
+    }
+    #[cfg(test)]
+    pub fn ensure_placement(&self, _rect: Rect) -> Result<Placement, String> {
+        Ok(if self.valid() {
+            Placement::Valid
+        } else {
+            Placement::Invalid
+        })
     }
     pub fn valid(&self) -> bool {
         // SAFETY: IsWindow accepts stale handles and GetParent checked before use.
         unsafe {
+            let parent_visible = cfg!(test) || IsWindowVisible(self.parent).as_bool();
             IsWindow(self.hwnd).as_bool()
                 && IsWindow(self.parent).as_bool()
+                && parent_visible
                 && IsWindow(self.icons).as_bool()
                 && GetParent(self.hwnd).is_ok_and(|p| p == self.parent)
         }

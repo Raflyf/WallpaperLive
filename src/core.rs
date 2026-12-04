@@ -252,6 +252,7 @@ pub enum Fit {
 pub struct Settings {
     pub path: Option<PathBuf>,
     pub monitor: String,
+    pub monitor_pinned: bool,
     pub wallpapers: Vec<(String, PathBuf)>,
     pub fit: Fit,
     pub pause_battery: bool,
@@ -279,7 +280,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             path: None,
-            monitor: String::new(),
+            monitor: "*".into(),
+            monitor_pinned: false,
             wallpapers: Vec::new(),
             fit: Fit::Fill,
             pause_battery: true,
@@ -373,6 +375,9 @@ impl Settings {
         if self.acrylic_blur {
             content.push_str("acrylic=true\n");
         }
+        if self.monitor_pinned {
+            content.push_str("monitor_pinned=true\n");
+        }
         if self.quality != Quality::Optimize {
             let _ = writeln!(content, "quality={}", self.quality.key());
         }
@@ -431,6 +436,7 @@ impl Settings {
         }
         let mut lines: Vec<_> = text.lines().collect();
         let mut acrylic = None;
+        let mut monitor_pinned = None;
         let mut quality = None;
         let mut gpu_preference = None;
         let mut audio_volume = None;
@@ -457,6 +463,11 @@ impl Settings {
                 {
                     lines.pop();
                     acrylic = Some(parse_bool(v, "Invalid acrylic blur setting")?);
+                } else if let Some(v) = last.strip_prefix("monitor_pinned=")
+                    && monitor_pinned.is_none()
+                {
+                    lines.pop();
+                    monitor_pinned = Some(parse_bool(v, "Invalid display pin setting")?);
                 } else if let Some(v) = last.strip_prefix("quality=")
                     && quality.is_none()
                 {
@@ -653,6 +664,7 @@ impl Settings {
                 Some(PathBuf::from(path))
             },
             monitor,
+            monitor_pinned: monitor_pinned.unwrap_or(false),
             wallpapers,
             fit,
             pause_battery,
@@ -949,9 +961,12 @@ pub fn live_extension(path: &Path) -> bool {
     ];
     matches_ext(path, &LIVE)
 }
+pub fn image_extension(path: &Path) -> bool {
+    const IMAGE: [&str; 7] = ["gif", "apng", "png", "jpg", "jpeg", "bmp", "webp"];
+    matches_ext(path, &IMAGE)
+}
 pub fn supported_extension(path: &Path) -> bool {
-    const STILL: [&str; 5] = ["png", "jpg", "jpeg", "bmp", "webp"];
-    live_extension(path) || matches_ext(path, &STILL)
+    live_extension(path) || image_extension(path)
 }
 pub fn is_local_drive(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
@@ -1055,6 +1070,8 @@ mod tests {
     fn conservative_defaults() {
         let s = Settings::default();
         assert!(s.path.is_none());
+        assert_eq!(s.monitor, "*");
+        assert!(!s.monitor_pinned);
         assert!(s.pause_battery);
         assert_eq!(s.fit, Fit::Fill);
     }
@@ -1064,6 +1081,7 @@ mod tests {
         let s = Settings {
             path: Some(PathBuf::from(r"C:\media\pemandangan senja é.mp4")),
             monitor: r"\\.\DISPLAY1".into(),
+            monitor_pinned: true,
             wallpapers: Vec::new(),
             fit: Fit::Contain,
             pause_battery: false,

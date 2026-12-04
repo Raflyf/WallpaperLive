@@ -1,6 +1,6 @@
 use crate::{
     core::{Fit, PauseReasons, Rect, Settings, validate_media},
-    desktop::{self, Monitor, Surface},
+    desktop::{self, Monitor, Placement, Surface},
     mpv::{self, Event, Mpv},
     visuals,
 };
@@ -43,8 +43,8 @@ use windows::{
             Input::KeyboardAndMouse::{
                 EnableWindow, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture,
                 SetCapture, SetFocus, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
-                VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F6, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT,
-                VK_SPACE, VK_TAB, VK_UP,
+                VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F6, VK_LEFT, VK_RETURN, VK_RIGHT,
+                VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -537,6 +537,56 @@ fn random_index(bound: usize) -> usize {
     }
 }
 
+fn format_display_badge(
+    displays: &[usize],
+    total_monitors: usize,
+    distinct_paths: usize,
+) -> String {
+    if total_monitors <= 1 || (distinct_paths <= 1 && displays.len() >= total_monitors) {
+        return "Active".to_owned();
+    }
+    match displays {
+        [] => "Active".to_owned(),
+        [only] => format!("Display {only}"),
+        [a, b] => format!("D{a}, D{b}"),
+        [a, b, rest @ ..] => format!("D{a}, D{b} +{}", rest.len()),
+    }
+}
+
+#[inline]
+fn library_delete_shortcut_allowed(
+    tab: visuals::Tab,
+    is_edit_focus: bool,
+    has_marked: bool,
+    vk: u16,
+) -> bool {
+    tab == visuals::Tab::Library && !is_edit_focus && has_marked && vk == VK_DELETE.0
+}
+
+fn parse_open_file_names(buf: &[u16]) -> Vec<PathBuf> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let rel_end = buf[start..]
+            .iter()
+            .position(|&u| u == 0)
+            .unwrap_or(buf.len() - start);
+        if rel_end == 0 {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..start + rel_end]));
+        start += rel_end + 1;
+    }
+    match parts.as_slice() {
+        [] => Vec::new(),
+        [single] => vec![PathBuf::from(single)],
+        [dir, files @ ..] => {
+            let base = Path::new(dir);
+            files.iter().map(|name| base.join(name)).collect()
+        }
+    }
+}
+
 fn parse_hex_color(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
@@ -920,6 +970,21 @@ fn dormant_grace(reasons: &PauseReasons) -> Option<Duration> {
         None
     }
 }
+
+#[inline]
+fn can_recover_while_paused(reasons: &PauseReasons) -> bool {
+    dormant_grace(reasons).is_none()
+}
+
+fn monitors_match(a: &[Monitor], b: &[Monitor]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.name == y.name
+                && x.rect == y.rect
+                && x.work_rect == y.work_rect
+                && x.primary == y.primary
+        })
+}
 fn is_shell_class(class: &[u16]) -> bool {
     const SHELL: [&str; 8] = [
         "Progman",
@@ -1200,6 +1265,7 @@ struct Playback {
     path: PathBuf,
     audio_enabled: bool,
     audio_volume: u8,
+    display_size: (i32, i32),
     specs: PlaybackSpecs,
 }
 struct Dormant {
@@ -1341,6 +1407,7 @@ struct App {
     search: String,
     sort: crate::library::Sort,
     folder_roots: Vec<PathBuf>,
+    excluded_files: Vec<PathBuf>,
     marked: Vec<PathBuf>,
     preparation: Option<(PathBuf, (u32, u32), u32)>,
     preparation_thread: Option<(
@@ -1364,6 +1431,7 @@ struct App {
     status_dirty: std::cell::Cell<bool>,
     slideshow_clock: SlideshowClock,
     last_folder_sync: Option<Instant>,
+    display_settle_until: Option<Instant>,
     page: usize,
     tab: visuals::Tab,
     thumbnail_pending: Option<PathBuf>,
@@ -1430,6 +1498,9 @@ impl App {
         self.reasons = reasons;
         result
     }
+    fn is_monitor_connected(&self, monitor: &str) -> bool {
+        self.monitors.is_empty() || self.monitors.iter().any(|m| m.name == monitor)
+    }
     fn target_monitors(&self) -> Vec<String> {
         self.monitors
             .iter()
@@ -1450,21 +1521,111 @@ impl App {
             }))
             .collect()
     }
+    fn active_display_badges(&self) -> Vec<(PathBuf, String)> {
+        if !self.displays.is_empty() {
+            let mut grouped: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+            for (idx, display) in self.displays.iter().enumerate() {
+                if !self.is_monitor_connected(&display.monitor) {
+                    continue;
+                }
+                let Some(path) = display
+                    .playback
+                    .as_ref()
+                    .map(|p| &p.path)
+                    .or_else(|| display.dormant.as_ref().map(|dm| &dm.path))
+                else {
+                    continue;
+                };
+                let display_num = self
+                    .monitors
+                    .iter()
+                    .position(|m| m.name == display.monitor)
+                    .unwrap_or(idx)
+                    + 1;
+                if let Some((_, nums)) = grouped
+                    .iter_mut()
+                    .find(|(existing, _)| crate::library::same_path(existing, path))
+                {
+                    if !nums.contains(&display_num) {
+                        nums.push(display_num);
+                    }
+                } else {
+                    grouped.push((path.clone(), vec![display_num]));
+                }
+            }
+            let total_monitors = self.monitors.len().max(1);
+            let distinct_paths = grouped.len();
+            return grouped
+                .into_iter()
+                .map(|(path, mut nums)| {
+                    nums.sort_unstable();
+                    let label = format_display_badge(&nums, total_monitors, distinct_paths);
+                    (path, label)
+                })
+                .collect();
+        }
+        self.playback
+            .as_ref()
+            .map(|p| p.path.clone())
+            .or_else(|| self.dormant.as_ref().map(|d| d.path.clone()))
+            .into_iter()
+            .map(|path| (path, "Active".to_owned()))
+            .collect()
+    }
+    fn sync_playing_visuals(&self) {
+        let entries = self.active_display_badges();
+        if visuals::playing_displays(&entries)
+            && self.tab == visuals::Tab::Library
+            && !self.hwnd.0.is_null()
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+        {
+            for i in 0..9 {
+                // SAFETY: invalidates owned Library tiles when active monitor badges change.
+                unsafe {
+                    let _ = InvalidateRect(self.control(visuals::TILE_BASE + i), None, false);
+                }
+            }
+        }
+    }
     fn display_audio(&self) -> bool {
         self.settings.audio_enabled
             && (self.active_monitor.is_none() || self.active_monitor == self.audio_monitor)
     }
     fn sync_audio(&mut self) -> Result<(), String> {
-        if self.audio_monitor.as_ref().is_none_or(|name| {
-            !self
-                .displays
-                .iter()
-                .any(|d| &d.monitor == name && d.playback.is_some())
-        }) {
+        let has_video_display = self.displays.iter().any(|d| {
+            self.is_monitor_connected(&d.monitor)
+                && d.playback.as_ref().is_some_and(|p| !p.specs.still_image)
+        });
+        let keep_current = self.audio_monitor.as_ref().is_some_and(|name| {
+            self.is_monitor_connected(name)
+                && self.displays.iter().any(|d| {
+                    &d.monitor == name
+                        && d.playback
+                            .as_ref()
+                            .is_some_and(|p| !has_video_display || !p.specs.still_image)
+                })
+        });
+        if !keep_current {
             self.audio_monitor = self
                 .displays
                 .iter()
-                .find(|d| d.playback.is_some())
+                .find(|d| {
+                    self.is_monitor_connected(&d.monitor)
+                        && d.playback
+                            .as_ref()
+                            .is_some_and(|p| p.specs.has_audio && !p.specs.still_image)
+                })
+                .or_else(|| {
+                    self.displays.iter().find(|d| {
+                        self.is_monitor_connected(&d.monitor)
+                            && d.playback.as_ref().is_some_and(|p| !p.specs.still_image)
+                    })
+                })
+                .or_else(|| {
+                    self.displays
+                        .iter()
+                        .find(|d| self.is_monitor_connected(&d.monitor) && d.playback.is_some())
+                })
                 .map(|d| d.monitor.clone());
         }
         for display in &mut self.displays {
@@ -1498,6 +1659,24 @@ impl App {
         let targets = self.target_monitors();
         if targets.is_empty() {
             return Err("No selected display is connected".into());
+        }
+        if self.settings.monitor == "*" {
+            for index in 0..self.displays.len() {
+                if !self.is_monitor_connected(&self.displays[index].monitor) {
+                    let _ = self.with_display(index, |app| {
+                        app.cancel_preparation();
+                        app.recovery = None;
+                        app.dormant = None;
+                        app.release_playback();
+                        Ok(())
+                    });
+                }
+            }
+            self.displays
+                .retain(|d| self.monitors.iter().any(|m| m.name == d.monitor));
+            self.settings
+                .wallpapers
+                .retain(|(m, _)| self.monitors.iter().any(|mon| mon.name == *m));
         }
         if self
             .settings
@@ -1540,7 +1719,71 @@ impl App {
         }
         Ok(())
     }
+    fn active_fallback_wallpaper(&self) -> Option<(PathBuf, f64)> {
+        let primary_name = self
+            .monitors
+            .iter()
+            .find(|m| m.primary)
+            .map(|m| m.name.as_str());
+        let extract = |d: &DisplayState| -> Option<(PathBuf, f64)> {
+            d.playback
+                .as_ref()
+                .map(|p| {
+                    (
+                        p.path.clone(),
+                        playback_position(p).unwrap_or(d.resume_position),
+                    )
+                })
+                .or_else(|| d.dormant.as_ref().map(|dm| (dm.path.clone(), dm.position)))
+                .or_else(|| {
+                    d.preparation
+                        .as_ref()
+                        .map(|(p, _, _)| (p.clone(), d.resume_position))
+                })
+                .or_else(|| {
+                    d.recovery
+                        .as_ref()
+                        .map(|(_, _, p)| (p.clone(), d.resume_position))
+                })
+        };
+        if let Some(primary) = primary_name
+            && let Some(found) = self
+                .displays
+                .iter()
+                .find(|d| d.monitor == primary)
+                .and_then(extract)
+        {
+            return Some(found);
+        }
+        if let Some(found) = self.displays.iter().find_map(extract) {
+            return Some(found);
+        }
+        if let Some(playback) = &self.playback {
+            return Some((
+                playback.path.clone(),
+                playback_position(playback).unwrap_or(self.resume_position),
+            ));
+        }
+        if let Some(dormant) = &self.dormant {
+            return Some((dormant.path.clone(), dormant.position));
+        }
+        if let Some((_, _, path)) = &self.recovery {
+            return Some((path.clone(), self.resume_position));
+        }
+        if !self.settings.wallpapers.is_empty()
+            && let Some(path) = self.settings.path.clone()
+        {
+            return Some((path, 0.0));
+        }
+        None
+    }
     fn restore_displays(&mut self) -> Result<(), String> {
+        self.restore_displays_with_delay(None)
+    }
+    fn restore_displays_with_delay(
+        &mut self,
+        settle_delay: Option<Duration>,
+    ) -> Result<(), String> {
         let assignments = self.settings.wallpapers.clone();
         for (monitor, path) in assignments {
             if self
@@ -1552,12 +1795,37 @@ impl App {
             }
             self.displays.push(DisplayState::new(monitor.clone()));
             let index = self.displays.len() - 1;
-            if self.monitors.iter().any(|display| display.name == monitor) {
+            let connected = self.monitors.iter().any(|display| display.name == monitor);
+            if connected && settle_delay.is_none() {
                 if let Err(error) = self.with_display(index, |app| app.start_path(&path)) {
                     self.error = Some(error);
                 }
             } else {
-                self.displays[index].recovery = Some((Instant::now(), 0, path));
+                let due = Instant::now() + settle_delay.unwrap_or_default();
+                self.displays[index].recovery = Some((due, 0, path));
+            }
+        }
+        if self.settings.monitor == "*"
+            && let Some((fallback_path, resume_pos)) = self.active_fallback_wallpaper()
+        {
+            let connected_monitors: Vec<String> =
+                self.monitors.iter().map(|m| m.name.clone()).collect();
+            for monitor in connected_monitors {
+                if self.displays.iter().any(|d| d.monitor == monitor) {
+                    continue;
+                }
+                let mut state = DisplayState::new(monitor);
+                state.resume_position = resume_pos;
+                self.displays.push(state);
+                let index = self.displays.len() - 1;
+                if let Some(delay) = settle_delay {
+                    self.displays[index].recovery =
+                        Some((Instant::now() + delay, 0, fallback_path.clone()));
+                } else if let Err(error) =
+                    self.with_display(index, |app| app.start_path(&fallback_path))
+                {
+                    self.error = Some(error);
+                }
             }
         }
         self.sync_audio()?;
@@ -1567,6 +1835,14 @@ impl App {
         Ok(())
     }
     fn tick_displays(&mut self) -> Result<(), String> {
+        if !self.hwnd.0.is_null()
+            && !self.monitors.is_empty()
+            && self.monitors.iter().all(|m| m.name.starts_with(r"\\.\"))
+            && let Ok(live_monitors) = desktop::monitors()
+            && !monitors_match(&self.monitors, &live_monitors)
+        {
+            self.displays_changed(false)?;
+        }
         if self.settings.pause_fullscreen {
             collect_occluding_windows_into(&mut self.occluding_buf);
             self.window_snapshot_valid = true;
@@ -1604,7 +1880,16 @@ impl App {
         self.window_snapshot_valid = false;
         self.displays.retain(DisplayState::active);
         self.sync_audio()?;
-        visuals::playing_all(&self.active_paths());
+        self.sync_playing_visuals();
+        if self
+            .display_settle_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.display_settle_until = None;
+            if self.settings.clock_enabled {
+                self.sync_clock();
+            }
+        }
         let connected = self
             .displays
             .iter()
@@ -1615,6 +1900,7 @@ impl App {
                 .iter()
                 .any(|display| display.preparation_thread.is_some())
             || self.thumbnail_thread.is_some()
+            || self.display_settle_until.is_some()
         {
             self.arm_monitor()?;
         } else {
@@ -1640,10 +1926,37 @@ impl App {
         }
         Ok(())
     }
-    fn displays_changed(&mut self) -> Result<(), String> {
+    fn displays_changed(&mut self, explorer_restarted: bool) -> Result<(), String> {
         self.refresh_monitors()?;
+        let settle = Duration::from_millis(700);
+        let mut adjusted_surface = false;
         for index in 0..self.displays.len() {
-            self.with_display(index, |app| {
+            let monitor_rect = self
+                .monitors
+                .iter()
+                .find(|m| m.name == self.displays[index].monitor)
+                .map(|m| m.rect);
+            let adjusted = self.with_display(index, |app| {
+                let placement = if !explorer_restarted
+                    && let Some(rect) = monitor_rect
+                    && app.loaded
+                {
+                    let new_size = (rect.right - rect.left, rect.bottom - rect.top);
+                    app.playback
+                        .as_ref()
+                        .filter(|p| p.display_size == new_size)
+                        .map(|p| {
+                            p.surface
+                                .ensure_placement(rect)
+                                .unwrap_or(Placement::Invalid)
+                        })
+                        .unwrap_or(Placement::Invalid)
+                } else {
+                    Placement::Invalid
+                };
+                if placement != Placement::Invalid {
+                    return Ok(placement == Placement::Adjusted);
+                }
                 let path = app
                     .playback
                     .as_ref()
@@ -1661,12 +1974,17 @@ impl App {
                     app.cancel_preparation();
                     app.dormant = None;
                     app.release_playback();
-                    app.recovery = Some((Instant::now() + Duration::from_millis(500), 0, path));
+                    app.recovery = Some((Instant::now() + settle, 0, path));
                 }
-                Ok(())
+                Ok(false)
             })?;
+            adjusted_surface |= adjusted;
         }
-        self.restore_displays()?;
+        if adjusted_surface {
+            crate::clock_widget::sync_zorder();
+        }
+        self.restore_displays_with_delay(Some(settle))?;
+        self.display_settle_until = Some(Instant::now() + Duration::from_secs(3));
         self.arm_monitor()
     }
     fn control(&self, id: usize) -> HWND {
@@ -2254,21 +2572,35 @@ impl App {
     }
     fn refresh_monitors(&mut self) -> Result<(), String> {
         let monitors = desktop::monitors()?;
+        if self.settings.monitor.is_empty()
+            || (self.settings.monitor != "*"
+                && !self.settings.monitor_pinned
+                && self.settings.wallpapers.len() <= 1)
+        {
+            self.settings.monitor = "*".to_owned();
+        }
         if self.settings.wallpapers.is_empty()
             && let Some(path) = self.settings.path.clone()
         {
-            let monitor = if self.settings.monitor.is_empty() {
-                monitors[0].name.clone()
+            if self.settings.monitor == "*" {
+                for monitor in &monitors {
+                    self.settings
+                        .wallpapers
+                        .push((monitor.name.clone(), path.clone()));
+                }
             } else {
-                self.settings.monitor.clone()
-            };
-            if monitor != "*" {
-                self.settings.wallpapers.push((monitor, path));
+                self.settings
+                    .wallpapers
+                    .push((self.settings.monitor.clone(), path));
             }
         }
         if self.settings.monitor != "*" && !monitors.iter().any(|m| m.name == self.settings.monitor)
         {
-            self.settings.monitor = monitors[0].name.clone();
+            self.settings.monitor = if self.settings.monitor_pinned {
+                monitors[0].name.clone()
+            } else {
+                "*".to_owned()
+            };
         }
         self.monitors = monitors;
         if self.settings.monitor == "*" {
@@ -2448,6 +2780,8 @@ impl App {
             CTX_RETRY_THUMBNAIL => self.retry_thumbnail(&path)?,
             CTX_REMOVE => {
                 self.remove_selected()?;
+                self.refresh_library()?;
+                self.update_status();
             }
             _ => {}
         }
@@ -2508,6 +2842,7 @@ impl App {
         unsafe {
             let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
             let scale = |n: i32| n * dpi / 96;
+            let dpi_changed = self.layout_state.is_some_and(|(d, _, _)| d != dpi);
             let font_dirty =
                 self.font.0.is_null() || self.layout_state.is_none_or(|(d, _, _)| d != dpi);
             if font_dirty {
@@ -2542,6 +2877,9 @@ impl App {
                     let _ = DeleteObject(self.font);
                 }
                 self.font = font;
+                if dpi_changed && self.settings.clock_enabled {
+                    self.sync_clock();
+                }
             }
             if IsIconic(self.hwnd).as_bool() {
                 return Ok(());
@@ -2682,7 +3020,7 @@ impl App {
         visuals::library_empty(self.library.is_empty());
         self.text(visuals::SORT, self.sort.label());
         visuals::selected(self.selected.clone());
-        visuals::playing_all(&self.active_paths());
+        self.sync_playing_visuals();
         self.text(visuals::PAGE, &format!("Page {} of {pages}", self.page + 1));
         for (i, path) in paths.iter().enumerate() {
             self.text(
@@ -2769,7 +3107,7 @@ impl App {
         let start = self.page * 9;
         let paths: Vec<_> = view.iter().skip(start).take(9).cloned().collect();
         visuals::tiles(&paths);
-        visuals::playing_all(&self.active_paths());
+        self.sync_playing_visuals();
         self.text(visuals::PAGE, &format!("Page {} of {pages}", self.page + 1));
         for (i, path) in paths.iter().enumerate() {
             self.text(
@@ -2931,23 +3269,65 @@ impl App {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn add_media(&mut self, path: PathBuf) -> Result<(), String> {
-        let path = validate_media(&path)?;
+        self.add_media_many(vec![path])
+    }
+    fn add_media_many(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut validated: Vec<PathBuf> = Vec::with_capacity(paths.len());
+        let mut first_error = None;
+        for raw in paths {
+            match validate_media(&raw) {
+                Ok(path) => {
+                    if !validated
+                        .iter()
+                        .any(|existing| crate::library::same_path(existing, &path))
+                    {
+                        validated.push(path);
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if validated.is_empty() {
+            return Err(first_error.unwrap_or_else(|| "Unsupported file format".into()));
+        }
         let mut library = self.library.clone();
-        library.retain(|p| p != &path);
-        library.insert(0, path.clone());
+        for path in validated.iter().rev() {
+            library.retain(|p| !crate::library::same_path(p, path));
+            library.insert(0, path.clone());
+        }
         if library.len() > crate::library::MAX_FILES {
             return Err("Library is full (4096 files); remove entries before adding more".into());
         }
-        self.save_library(&library)?;
+        let previous_excluded = self.excluded_files.clone();
+        self.excluded_files.retain(|excluded| {
+            !validated
+                .iter()
+                .any(|added| crate::library::same_path(excluded, added))
+        });
+        if let Err(err) = self.save_library(&library) {
+            self.excluded_files = previous_excluded;
+            return Err(err);
+        }
+        let primary = validated[0].clone();
         self.library = library;
         self.folder_filter = None;
-        self.marked = vec![path.clone()];
+        self.marked = validated.clone();
         self.page = 0;
-        self.selected = Some(path.clone());
+        self.selected = Some(primary);
         self.error = None;
+        for path in &validated {
+            self.thumbnail_failed.remove(path);
+        }
         self.refresh_library()?;
-        self.thumbnail_failed.remove(&path);
         self.request_thumbnails();
         self.update_status();
         Ok(())
@@ -2963,13 +3343,23 @@ impl App {
         }
         let parent = self.config.parent().ok_or("Invalid library directory")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let mut recent =
-            String::with_capacity(16 + self.folder_roots.len() * 48 + paths.len() * 64);
+        let mut recent = String::with_capacity(
+            16 + (self.folder_roots.len() + self.excluded_files.len()) * 48 + paths.len() * 64,
+        );
         recent.push_str("version=2\n");
         for root in &self.folder_roots {
             crate::core::validate_path_syntax(root)?;
             recent.push_str("folder=");
             recent.push_str(root.to_str().ok_or("Folder name is not valid Unicode")?);
+            recent.push('\n');
+        }
+        for excluded in self.excluded_files.iter().take(crate::library::MAX_FILES) {
+            let text = excluded
+                .to_str()
+                .ok_or("Excluded file name is not valid Unicode")?;
+            crate::core::validate_path_syntax(excluded)?;
+            recent.push_str("exclude=");
+            recent.push_str(text);
             recent.push('\n');
         }
         for path in paths {
@@ -3022,7 +3412,22 @@ impl App {
             .filter(|p| !selected.contains(p))
             .cloned()
             .collect();
-        self.save_library(&paths)?;
+        let previous_excluded = self.excluded_files.clone();
+        for path in &selected {
+            if crate::library::in_any_folder(path, &self.folder_roots)
+                && !self
+                    .excluded_files
+                    .iter()
+                    .any(|existing| crate::library::same_path(existing, path))
+                && self.excluded_files.len() < crate::library::MAX_FILES
+            {
+                self.excluded_files.push(path.clone());
+            }
+        }
+        if let Err(err) = self.save_library(&paths) {
+            self.excluded_files = previous_excluded;
+            return Err(err);
+        }
         let must_stop = self
             .settings
             .path
@@ -3795,6 +4200,7 @@ impl App {
             return self.open_website(TRANSPARENT_BAR_URL);
         };
         let mut tb_hwnd = find_transparentbar_window(&exe);
+        let mut cached_list: Option<String> = None;
         let spawned = tb_hwnd.is_none();
         if spawned {
             let mut cmd = std::process::Command::new(&exe);
@@ -3810,7 +4216,10 @@ impl App {
                 if tb_hwnd.is_none() {
                     tb_hwnd = find_transparentbar_window(&exe);
                 }
-                if tb_hwnd.is_some() && query_transparentbar_pipe("LIST\n", true).is_ok() {
+                if tb_hwnd.is_some()
+                    && let Ok(raw) = query_transparentbar_pipe("LIST\n", true)
+                {
+                    cached_list = Some(raw);
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -3823,7 +4232,8 @@ impl App {
                 .map_err(native_error)?;
         }
         if tb_hwnd.is_some()
-            && let Ok(raw_list) = query_transparentbar_pipe("LIST\n", true)
+            && let Some(raw_list) =
+                cached_list.or_else(|| query_transparentbar_pipe("LIST\n", true).ok())
             && let Ok(dynamic_items) = parse_dynamic_menu(&raw_list)
         {
             let entries: Vec<crate::tray::MenuEntry<'_>> = dynamic_items
@@ -3900,7 +4310,11 @@ impl App {
             return;
         }
         self.last_folder_sync = Some(now);
-        if crate::library::sync_folders(&mut self.library, &self.folder_roots) {
+        if crate::library::sync_folders(
+            &mut self.library,
+            &self.folder_roots,
+            &mut self.excluded_files,
+        ) {
             self.marked.retain(|p| self.library.contains(p));
             if self
                 .selected
@@ -3919,10 +4333,14 @@ impl App {
         if self.multi_dispatch {
             return Ok(());
         }
+        let is_target =
+            |monitor: &str| self.settings.monitor == "*" || monitor == self.settings.monitor;
         let actively_playing = if !self.displays.is_empty() {
             self.reasons.reason().is_none()
                 && self.displays.iter().any(|d| {
-                    d.loaded
+                    self.is_monitor_connected(&d.monitor)
+                        && is_target(&d.monitor)
+                        && d.loaded
                         && d.playback.is_some()
                         && !d.requested_pause
                         && d.pause_reason.is_none()
@@ -3942,11 +4360,11 @@ impl App {
         ) {
             return Ok(());
         }
-        let filtered_pool: Vec<PathBuf> = self
-            .library_view()
-            .into_iter()
-            .filter(|p| p.is_file())
-            .collect();
+        let filtered_pool: Vec<PathBuf> =
+            crate::library::view(&self.library, self.folder_filter.as_deref(), "", self.sort)
+                .into_iter()
+                .filter(|p| p.is_file())
+                .collect();
         let pool = if filtered_pool.len() >= 2 {
             filtered_pool
         } else {
@@ -3963,6 +4381,7 @@ impl App {
             .or_else(|| {
                 self.displays
                     .iter()
+                    .filter(|d| self.is_monitor_connected(&d.monitor) && is_target(&d.monitor))
                     .find_map(|d| d.playback.as_ref().map(|p| p.path.as_path()))
             })
             .or(self.settings.path.as_deref());
@@ -4099,6 +4518,7 @@ impl App {
         self.paused_since = None;
         self.pause_trimmed = false;
         self.update_reasons();
+        let is_image = crate::core::image_extension(&path);
         let prepared = crate::cache::Prepared {
             path: path.clone(),
             width: 0,
@@ -4107,12 +4527,14 @@ impl App {
             cached: false,
             note: if self.settings.quality == crate::core::Quality::Native {
                 "Native quality (original media)".into()
+            } else if is_image {
+                "Original image (video cache only)".into()
             } else {
                 "Original media".into()
             },
         };
         self.load_prepared(path.clone(), prepared, self.resume_position)?;
-        if self.settings.quality != crate::core::Quality::Native {
+        if self.settings.quality != crate::core::Quality::Native && !is_image {
             self.preparation = Some((path, display, crate::cache::CACHE_FPS));
             self.launch_preparation()?;
         }
@@ -4223,6 +4645,7 @@ impl App {
         position: f64,
     ) -> Result<(), String> {
         let rect = self.screen().rect;
+        let display_size = (rect.right - rect.left, rect.bottom - rect.top);
         let monitor_name = self.screen().name.clone();
         let audio_enabled = self.display_audio() && self.settings.audio_volume > 0;
         let audio_volume = self.settings.audio_volume;
@@ -4235,6 +4658,7 @@ impl App {
             playback.player.set_audio(audio_enabled)?;
             playback.audio_enabled = audio_enabled;
             playback.audio_volume = audio_volume;
+            playback.display_size = display_size;
             playback.specs = PlaybackSpecs::default();
             request = playback.player.load(&prepared.path)?;
             playback.path = path;
@@ -4267,6 +4691,7 @@ impl App {
                 path,
                 audio_enabled,
                 audio_volume,
+                display_size,
                 specs: PlaybackSpecs::default(),
             });
         }
@@ -4308,7 +4733,7 @@ impl App {
                 .retain(|display| display.preparation_thread.is_some());
             self.reasons.manual = false;
             self.audio_monitor = None;
-            visuals::playing_all(&[]);
+            visuals::playing_displays(&[]);
             self.error = None;
             if !self.displays.is_empty() || self.thumbnail_thread.is_some() {
                 self.arm_monitor()?;
@@ -4416,14 +4841,21 @@ impl App {
             || self.preparation.is_some()
             || self.prepared_waiting.is_some()
             || self.paused_since.is_some();
-        let display_fast = self.displays.iter().any(|d| {
-            (d.playback.is_some() && !d.loaded)
-                || d.recovery.is_some()
-                || d.preparation.is_some()
-                || d.prepared_waiting.is_some()
-                || d.paused_since.is_some()
-        });
-        self_fast || display_fast || self.thumbnail_thread.is_some()
+        let display_fast = self
+            .displays
+            .iter()
+            .filter(|d| self.is_monitor_connected(&d.monitor))
+            .any(|d| {
+                (d.playback.is_some() && !d.loaded)
+                    || d.recovery.is_some()
+                    || d.preparation.is_some()
+                    || d.prepared_waiting.is_some()
+                    || d.paused_since.is_some()
+            });
+        let settling = self
+            .display_settle_until
+            .is_some_and(|until| Instant::now() < until);
+        self_fast || display_fast || self.thumbnail_thread.is_some() || settling
     }
     fn arm_monitor(&mut self) -> Result<(), String> {
         // When hidden in tray and steady, WinEventHook + power/session notifications fire immediately,
@@ -4455,6 +4887,74 @@ impl App {
         self.prepared()?;
         self.events()?;
         let paused = self.reasons.reason().is_some();
+        let can_recover = !paused || can_recover_while_paused(&self.reasons);
+        if can_recover {
+            if let Some(dormant) = self.dormant.take() {
+                self.resume_position = dormant.position;
+                self.start_path(&dormant.path)?;
+            }
+            if self
+                .recovery
+                .as_ref()
+                .is_some_and(|(due, _, _)| Instant::now() >= *due)
+                && let Some((_, tries, path)) = self.recovery.take()
+            {
+                match self.start_path(&path) {
+                    Ok(()) => {}
+                    Err(error) if tries < 2 => {
+                        self.recovery = Some((
+                            Instant::now() + Duration::from_millis(1200),
+                            tries + 1,
+                            path,
+                        ));
+                        self.error = Some(error);
+                        self.arm_monitor()?;
+                    }
+                    Err(error) => {
+                        self.timer_interval_ms = 0;
+                        unsafe {
+                            let _ = KillTimer(self.hwnd, 1);
+                        }
+                        return Err(format!(
+                            "Desktop recovery failed after 3 attempts. Set the wallpaper again when Explorer is ready. {error}"
+                        ));
+                    }
+                }
+            }
+            if let Some(playback) = self.playback.as_ref() {
+                let placement = if self.loaded && !self.monitors.is_empty() {
+                    playback
+                        .surface
+                        .ensure_placement(self.screen().rect)
+                        .unwrap_or(Placement::Invalid)
+                } else if playback.surface.valid() {
+                    Placement::Valid
+                } else {
+                    Placement::Invalid
+                };
+                if placement == Placement::Adjusted {
+                    crate::clock_widget::sync_zorder();
+                } else if placement == Placement::Invalid {
+                    let path = playback.path.clone();
+                    self.resume_position =
+                        playback_position(playback).unwrap_or(self.resume_position);
+                    self.release_playback();
+                    self.recovery = Some((Instant::now() + Duration::from_millis(500), 0, path));
+                    self.arm_monitor()?;
+                    self.update_status();
+                    return Ok(());
+                }
+            }
+            if self
+                .loading_since
+                .is_some_and(|s| s.elapsed() > Duration::from_secs(15))
+            {
+                self.cancel_preparation();
+                self.release_playback();
+                self.arm_monitor()?;
+                return Err("Media did not finish loading. Try another file or decoder.".into());
+            }
+        }
         let still_image = self.playback.as_ref().is_some_and(|p| p.specs.still_image);
         if self.loaded && self.requested_pause != paused {
             if !paused && let Some((due, _, _)) = &mut self.prepared_waiting {
@@ -4544,60 +5044,19 @@ impl App {
             self.load_prepared(path, prepared, position)?;
         }
         self.launch_preparation()?;
-        if let Some(dormant) = self.dormant.take() {
-            self.resume_position = dormant.position;
-            self.start_path(&dormant.path)?;
-        }
-        if self
-            .recovery
-            .as_ref()
-            .is_some_and(|(due, _, _)| Instant::now() >= *due)
-            && let Some((_, tries, path)) = self.recovery.take()
-        {
-            match self.start_path(&path) {
-                Ok(()) => {}
-                Err(error) if tries < 2 => {
-                    self.recovery = Some((
-                        Instant::now() + Duration::from_millis(1200),
-                        tries + 1,
-                        path,
-                    ));
-                    self.error = Some(error);
-                    self.arm_monitor()?;
-                }
-                Err(error) => {
-                    self.timer_interval_ms = 0;
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, 1);
-                    }
-                    return Err(format!(
-                        "Desktop recovery failed after 3 attempts. Set the wallpaper again when Explorer is ready. {error}"
-                    ));
-                }
-            }
-        }
-        if let Some(playback) = self.playback.as_ref()
-            && !playback.surface.valid()
-        {
-            let path = playback.path.clone();
-            self.release_playback();
-            self.recovery = Some((Instant::now() + Duration::from_millis(500), 0, path));
-            self.arm_monitor()?;
-            self.update_status();
-            return Ok(());
-        }
-        if self
-            .loading_since
-            .is_some_and(|s| s.elapsed() > Duration::from_secs(15))
-        {
-            self.cancel_preparation();
-            self.release_playback();
-            self.arm_monitor()?;
-            return Err("Media did not finish loading. Try another file or decoder.".into());
-        }
         self.request_thumbnails();
         self.update_status();
         self.maybe_advance_slideshow()?;
+        if !self.multi_dispatch
+            && self
+                .display_settle_until
+                .is_some_and(|until| Instant::now() >= until)
+        {
+            self.display_settle_until = None;
+            if self.settings.clock_enabled {
+                self.sync_clock();
+            }
+        }
         if self.playback.is_none()
             && self.dormant.is_none()
             && self.preparation.is_none()
@@ -4605,6 +5064,7 @@ impl App {
             && self.preparation_thread.is_none()
             && self.prepared_waiting.is_none()
             && self.thumbnail_thread.is_none()
+            && self.display_settle_until.is_none()
         {
             self.timer_interval_ms = 0;
             unsafe {
@@ -4736,7 +5196,9 @@ impl App {
             }
         }
         self.loaded = true;
-        visuals::playing(Some(playing_path));
+        if !self.multi_dispatch {
+            visuals::playing(Some(playing_path));
+        }
         visuals::invalidate_backdrop_cache();
         for i in 0..9 {
             unsafe {
@@ -4754,6 +5216,9 @@ impl App {
     fn format_display_specs(&self) -> Option<String> {
         let mut entries = Vec::new();
         for (idx, display) in self.displays.iter().enumerate() {
+            if !self.is_monitor_connected(&display.monitor) {
+                continue;
+            }
             let Some(info) = display.playback_info.as_ref() else {
                 continue;
             };
@@ -4816,16 +5281,25 @@ impl App {
             format!("Error: {error}")
         } else if let Some(msg) = &self.decoder_download_status {
             msg.clone()
-        } else if self.displays.iter().any(DisplayState::active) {
+        } else if self
+            .displays
+            .iter()
+            .any(|d| self.is_monitor_connected(&d.monitor) && d.active())
+        {
             let ready = self
                 .displays
                 .iter()
-                .filter(|d| d.loaded && d.playback.is_some())
+                .filter(|d| {
+                    self.is_monitor_connected(&d.monitor) && d.loaded && d.playback.is_some()
+                })
                 .count();
             let paused = self
                 .displays
                 .iter()
                 .filter(|d| {
+                    if !self.is_monitor_connected(&d.monitor) {
+                        return false;
+                    }
                     let still = d.playback.as_ref().is_some_and(|p| p.specs.still_image);
                     is_playback_paused(d.loaded, d.requested_pause, d.actual_pause, still)
                         || d.dormant.is_some()
@@ -4834,18 +5308,23 @@ impl App {
             let loading = self
                 .displays
                 .iter()
-                .filter(|d| d.playback.is_some() && !d.loaded)
+                .filter(|d| {
+                    self.is_monitor_connected(&d.monitor) && d.playback.is_some() && !d.loaded
+                })
                 .count();
             let waiting = self
                 .displays
                 .iter()
-                .filter(|d| d.recovery.is_some() && d.playback.is_none())
+                .filter(|d| {
+                    self.is_monitor_connected(&d.monitor)
+                        && d.recovery.is_some()
+                        && d.playback.is_none()
+                })
                 .count();
-            let preparation = if self
-                .displays
-                .iter()
-                .any(|d| d.preparation.is_some() || d.prepared_waiting.is_some())
-            {
+            let preparation = if self.displays.iter().any(|d| {
+                self.is_monitor_connected(&d.monitor)
+                    && (d.preparation.is_some() || d.prepared_waiting.is_some())
+            }) {
                 " Preparing display cache in background; temporary RAM may be higher."
             } else {
                 ""
@@ -4853,7 +5332,12 @@ impl App {
             let reason = self
                 .reasons
                 .reason()
-                .or_else(|| self.displays.iter().find_map(|d| d.pause_reason))
+                .or_else(|| {
+                    self.displays
+                        .iter()
+                        .filter(|d| self.is_monitor_connected(&d.monitor))
+                        .find_map(|d| d.pause_reason)
+                })
                 .unwrap_or("Auto-pause per display");
             let spec_line = self.format_display_specs();
             let limit_note = if spec_line.is_none() {
@@ -4956,7 +5440,7 @@ impl App {
         }
     }
     fn pick(&mut self) -> Result<(), String> {
-        let mut file = vec![0u16; 32768];
+        let mut file = vec![0u16; 65536];
         let filter = wide(
             "Wallpaper media\0*.mp4;*.gif;*.mkv;*.webm;*.mov;*.avi;*.mpg;*.mpeg;*.m4v;*.apng;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0",
         );
@@ -4966,13 +5450,16 @@ impl App {
             lpstrFilter: PCWSTR(filter.as_ptr()),
             lpstrFile: windows::core::PWSTR(file.as_mut_ptr()),
             nMaxFile: file.len() as u32,
-            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            Flags: OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_EXPLORER
+                | OFN_ALLOWMULTISELECT,
             ..Default::default()
         };
         if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
-            let end = file.iter().position(|n| *n == 0).unwrap_or(file.len());
-            let path = validate_media(Path::new(&String::from_utf16_lossy(&file[..end])))?;
-            self.add_media(path)?;
+            let paths = parse_open_file_names(&file);
+            self.add_media_many(paths)?;
         } else {
             let error = unsafe { CommDlgExtendedError() };
             if error.0 != 0 {
@@ -5000,11 +5487,16 @@ impl App {
         let root = root.to_str().ok_or("Folder name is not valid Unicode")?;
         let root = PathBuf::from(root.strip_prefix(r"\\?\").unwrap_or(root));
         let previous = self.folder_roots.clone();
+        let previous_excluded = self.excluded_files.clone();
         if !self.folder_roots.contains(&root) {
             self.folder_roots.push(root.clone());
         }
+        self.excluded_files.retain(|excluded| {
+            !crate::library::in_any_folder(excluded, std::slice::from_ref(&root))
+        });
         if let Err(error) = self.save_library(&library) {
             self.folder_roots = previous;
+            self.excluded_files = previous_excluded;
             return Err(error);
         }
         self.library = library;
@@ -5094,10 +5586,8 @@ impl App {
                 && let Some(playback) = &display.playback
                 && !playback.specs.still_image
             {
-                playback.player.set_fps(
-                    fps,
-                    display.playback_info.as_ref().map(|p| p.fps).unwrap_or(0.0),
-                )?;
+                let source_fps = effective_source_fps(display.playback_info.as_ref(), playback);
+                playback.player.set_fps(fps, source_fps)?;
             }
         }
         if self.loaded
@@ -5113,18 +5603,28 @@ impl App {
     fn restart_active_wallpapers(&mut self) -> Result<(), String> {
         if !self.multi_dispatch && !self.displays.is_empty() {
             for index in 0..self.displays.len() {
-                let active_source = self
-                    .settings
-                    .wallpapers
-                    .iter()
-                    .find(|(m, _)| m.eq_ignore_ascii_case(&self.displays[index].monitor))
-                    .map(|(_, p)| p.clone())
-                    .filter(|_| {
-                        let d = &self.displays[index];
-                        d.playback.is_some()
-                            || d.preparation.is_some()
-                            || d.dormant.is_some()
-                            || d.recovery.is_some()
+                let connected = self.is_monitor_connected(&self.displays[index].monitor);
+                if !connected {
+                    self.with_display(index, |app| {
+                        app.cancel_preparation();
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                let d = &self.displays[index];
+                let active_source = d
+                    .playback
+                    .as_ref()
+                    .map(|p| p.path.clone())
+                    .or_else(|| d.dormant.as_ref().map(|dm| dm.path.clone()))
+                    .or_else(|| d.preparation.as_ref().map(|(p, _, _)| p.clone()))
+                    .or_else(|| d.recovery.as_ref().map(|(_, _, p)| p.clone()))
+                    .or_else(|| {
+                        self.settings
+                            .wallpapers
+                            .iter()
+                            .find(|(m, _)| m.eq_ignore_ascii_case(&d.monitor))
+                            .map(|(_, p)| p.clone())
                     });
                 if let Some(path) = active_source {
                     self.with_display(index, |app| {
@@ -5509,18 +6009,23 @@ impl App {
                         .unwrap_or(1)
                 };
                 if let Some(index) = self.selector(SCREEN, &labels, selected)? {
-                    let monitor = if index == 0 {
-                        "*".to_owned()
+                    let (monitor, pinned) = if index == 0 {
+                        ("*".to_owned(), false)
                     } else {
-                        self.monitors
-                            .get(index - 1)
-                            .ok_or("Display selection changed")?
-                            .name
-                            .clone()
+                        (
+                            self.monitors
+                                .get(index - 1)
+                                .ok_or("Display selection changed")?
+                                .name
+                                .clone(),
+                            true,
+                        )
                     };
                     let old = std::mem::replace(&mut self.settings.monitor, monitor);
+                    let old_pinned = std::mem::replace(&mut self.settings.monitor_pinned, pinned);
                     if let Err(error) = self.save() {
                         self.settings.monitor = old;
+                        self.settings.monitor_pinned = old_pinned;
                         return Err(error);
                     }
                     self.text(SCREEN, &labels[index]);
@@ -5542,10 +6047,14 @@ impl App {
                         self.settings.fit = old;
                         return Err(error);
                     }
+                    let can_wake = can_recover_while_paused(&self.reasons);
                     for index in 0..self.displays.len() {
                         if let Some(playback) = &self.displays[index].playback {
                             playback.player.set_fit(fit)?;
-                        } else if self.displays[index].dormant.is_some() {
+                        } else if can_wake
+                            && self.is_monitor_connected(&self.displays[index].monitor)
+                            && self.displays[index].dormant.is_some()
+                        {
                             self.with_display(index, |app| {
                                 if let Some(dormant) = app.dormant.take() {
                                     app.resume_position = dormant.position;
@@ -5557,7 +6066,7 @@ impl App {
                     }
                     if let Some(playback) = &self.playback {
                         playback.player.set_fit(fit)?;
-                    } else if let Some(dormant) = self.dormant.take() {
+                    } else if can_wake && let Some(dormant) = self.dormant.take() {
                         self.resume_position = dormant.position;
                         self.start_path(&dormant.path)?;
                     }
@@ -6579,20 +7088,22 @@ pub fn run() -> Result<(), String> {
             ),
         };
         let selected = settings.path.clone();
-        let (library, folder_roots, library_error) =
+        let (library, folder_roots, excluded_files, library_error) =
             match read_bounded_utf8(&config.with_file_name("recent.txt"), MAX_DATA_FILE_BYTES) {
                 Ok(text) => match crate::library::decode(&text) {
-                    Ok((files, roots)) => (files, roots, None),
+                    Ok(decoded) => (decoded.files, decoded.roots, decoded.excluded, None),
                     Err(error) => (
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Some(format!("Existing library was kept: {error}")),
                     ),
                 },
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    (Vec::new(), Vec::new(), None)
+                    (Vec::new(), Vec::new(), Vec::new(), None)
                 }
                 Err(error) => (
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Some(format!(
@@ -6656,6 +7167,7 @@ pub fn run() -> Result<(), String> {
             search: String::new(),
             sort: crate::library::Sort::default(),
             folder_roots,
+            excluded_files,
             marked: vec![],
             preparation: None,
             preparation_thread: None,
@@ -6676,6 +7188,7 @@ pub fn run() -> Result<(), String> {
             status_dirty: std::cell::Cell::new(false),
             slideshow_clock: SlideshowClock::default(),
             last_folder_sync: None,
+            display_settle_until: None,
             page: 0,
             tab: visuals::Tab::Library,
             thumbnail_pending: None,
@@ -6903,6 +7416,19 @@ pub fn run() -> Result<(), String> {
                         let _ = app.borrow_mut().step_page(delta);
                         drain_deferred_app_messages(hwnd);
                         continue;
+                    } else if library_delete_shortcut_allowed(
+                        tab,
+                        is_edit_focus,
+                        !app.borrow().marked.is_empty(),
+                        vk,
+                    ) {
+                        let _ = PostMessageW(
+                            hwnd,
+                            ACTION,
+                            WPARAM(visuals::REMOVE),
+                            LPARAM(internal_action_token()),
+                        );
+                        continue;
                     }
                 }
             }
@@ -6993,24 +7519,39 @@ fn handle_app_message(
         WM_TIMER => app.tick().map(|_| false),
         POWER => {
             app.wts_tick = 0;
-            match wparam.0 {
-                1 => app.update_reasons(),
-                2 => app.reasons.display_off = lparam.0 == 0,
-                3 => app.reasons.suspended = lparam.0 != 0,
-                _ => {}
+            let woke = match wparam.0 {
+                1 => {
+                    app.update_reasons();
+                    false
+                }
+                2 => {
+                    app.reasons.display_off = lparam.0 == 0;
+                    lparam.0 != 0
+                }
+                3 => {
+                    app.reasons.suspended = lparam.0 != 0;
+                    lparam.0 == 0
+                }
+                _ => false,
+            };
+            if woke && app.settings.clock_enabled {
+                crate::clock_widget::ensure_desktop_visible();
             }
             app.tick().map(|_| false)
         }
         SESSION => {
             app.wts_tick = 0;
             app.reasons.session_event(wparam.0 as u32);
+            if matches!(wparam.0, 1 | 8) && app.settings.clock_enabled {
+                crate::clock_widget::ensure_desktop_visible();
+            }
             app.tick().map(|_| false)
         }
         DISPLAY => {
             if app.tray_present {
                 let _ = app.tray(true);
             }
-            app.displays_changed()?;
+            app.displays_changed(wparam.0 != 0)?;
             app.sync_clock();
             Ok(false)
         }
@@ -7024,12 +7565,46 @@ fn handle_app_message(
             None => Ok(false),
         },
         DROP => {
-            let dropped = PENDING_DROPS.with(|q| q.borrow_mut().pop_front());
-            match dropped {
-                Some(Some(path)) => app.add_media(path).map(|_| false),
-                Some(None) => Err("Could not read the dropped file".into()),
-                None => Ok(false),
+            let batch: Vec<Option<PathBuf>> =
+                PENDING_DROPS.with(|q| q.borrow_mut().drain(..).collect());
+            if batch.is_empty() {
+                return Ok(false);
             }
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            let mut had_read_error = false;
+            for item in batch {
+                match item {
+                    Some(path) if path.is_dir() => dirs.push(path),
+                    Some(path) => files.push(path),
+                    None => had_read_error = true,
+                }
+            }
+            let mut imported_any = false;
+            let mut first_error = None;
+            for dir in dirs {
+                match app.import_folder(&dir) {
+                    Ok(()) => imported_any = true,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+            if !files.is_empty() {
+                match app.add_media_many(files) {
+                    Ok(()) => imported_any = true,
+                    Err(err) if first_error.is_none() => first_error = Some(err),
+                    Err(_) => {}
+                }
+            }
+            if !imported_any {
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
+                if had_read_error {
+                    return Err("Could not read the dropped file".into());
+                }
+            }
+            Ok(false)
         }
         _ => Ok(false),
     }
@@ -7693,18 +8268,25 @@ unsafe extern "system" fn window_proc(
             WM_DROPFILES => {
                 if wparam.0 != 0 {
                     let drop = HDROP(wparam.0 as *mut _);
+                    let count = DragQueryFileW(drop, u32::MAX, None).min(64);
                     let mut name = vec![0u16; 32768];
-                    let n = DragQueryFileW(drop, 0, Some(&mut name));
-                    DragFinish(drop);
-                    let path = (n > 0)
-                        .then(|| PathBuf::from(String::from_utf16_lossy(&name[..n as usize])));
                     PENDING_DROPS.with(|q| {
                         let mut q = q.borrow_mut();
-                        if q.len() < 64 {
+                        for idx in 0..count {
+                            if q.len() >= 64 {
+                                break;
+                            }
+                            let n = DragQueryFileW(drop, idx, Some(&mut name));
+                            let path = (n > 0).then(|| {
+                                PathBuf::from(String::from_utf16_lossy(&name[..n as usize]))
+                            });
                             q.push_back(path);
                         }
                     });
-                    dispatch_or_defer_app_message(window, DROP, WPARAM(0), LPARAM(0));
+                    DragFinish(drop);
+                    if count > 0 {
+                        dispatch_or_defer_app_message(window, DROP, WPARAM(0), LPARAM(0));
+                    }
                 }
                 LRESULT(0)
             }
@@ -7746,7 +8328,7 @@ unsafe extern "system" fn window_proc(
                 LRESULT(1)
             }
             _ if message == TASKBAR.load(std::sync::atomic::Ordering::Relaxed) && message != 0 => {
-                post(DISPLAY, WPARAM(0), LPARAM(0));
+                post(DISPLAY, WPARAM(1), LPARAM(0));
                 LRESULT(0)
             }
             _ => DefWindowProcW(window, message, wparam, lparam),
@@ -7874,6 +8456,7 @@ mod tests {
             search: String::new(),
             sort: crate::library::Sort::default(),
             folder_roots: vec![],
+            excluded_files: vec![],
             marked: vec![],
             preparation: None,
             preparation_thread: None,
@@ -7894,6 +8477,7 @@ mod tests {
             status_dirty: std::cell::Cell::new(false),
             slideshow_clock: SlideshowClock::default(),
             last_folder_sync: None,
+            display_settle_until: None,
             page: 0,
             tab: visuals::Tab::Library,
             thumbnail_pending: None,
@@ -9074,6 +9658,7 @@ mod tests {
             path: source.clone(),
             audio_enabled: false,
             audio_volume: 100,
+            display_size: (640, 360),
             specs: PlaybackSpecs::default(),
         });
         let original = || crate::cache::Prepared {
@@ -9353,6 +9938,7 @@ mod tests {
             search: String::new(),
             sort: crate::library::Sort::default(),
             folder_roots: vec![],
+            excluded_files: vec![],
             marked: vec![],
             preparation: None,
             preparation_thread: None,
@@ -9373,6 +9959,7 @@ mod tests {
             status_dirty: std::cell::Cell::new(false),
             slideshow_clock: SlideshowClock::default(),
             last_folder_sync: None,
+            display_settle_until: None,
             page: 0,
             tab: visuals::Tab::Library,
             thumbnail_pending: None,
@@ -11017,5 +11604,303 @@ mod tests {
         assert_eq!(sound_button_label(true, 0), "Sound: Off");
         assert_eq!(sound_button_label(true, 50), "Sound: 50%");
         assert_eq!(sound_button_label(true, 100), "Sound: 100%");
+    }
+
+    #[test]
+    fn recovery_runs_while_soft_paused_on_maximized_app_and_waits_when_locked() {
+        let missing = PathBuf::from(r"C:\wallpaperlive-paused-recovery-test\clip.mp4");
+        let mut app = fixture();
+        app.reasons.locked = true;
+        app.recovery = Some((Instant::now(), 2, missing.clone()));
+        // While session is locked (hard dormant pause), recovery stays queued without erroring.
+        assert!(app.tick().is_ok());
+        assert!(app.recovery.is_some());
+
+        // When unlocked with a maximized window open (soft pause), recovery executes immediately
+        // instead of waiting for Show Desktop.
+        app.reasons.locked = false;
+        app.reasons.maximized = true;
+        let err = app.tick().unwrap_err();
+        assert!(err.contains("3 attempts"));
+        assert!(app.recovery.is_none());
+    }
+
+    #[test]
+    fn all_displays_default_auto_extends_active_wallpaper_to_new_monitor() {
+        let rect1 = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let rect2 = Rect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let wall = PathBuf::from(r"C:\wallpaperlive-extend-test\main.mp4");
+        let mut app = fixture();
+        assert_eq!(app.settings.monitor, "*");
+        app.monitors = vec![
+            Monitor {
+                name: "DISP1".into(),
+                rect: rect1,
+                work_rect: rect1,
+                primary: true,
+            },
+            Monitor {
+                name: "DISP2".into(),
+                rect: rect2,
+                work_rect: rect2,
+                primary: false,
+            },
+        ];
+        // Stopped state must not auto-start anything on newly connected monitors.
+        app.restore_displays_with_delay(Some(Duration::from_millis(500)))
+            .unwrap();
+        assert!(app.displays.is_empty());
+
+        // Active wallpaper on DISP1 automatically extends to newly connected DISP2 under "*".
+        let mut d1 = DisplayState::new("DISP1".into());
+        d1.recovery = Some((Instant::now() + Duration::from_secs(1), 0, wall.clone()));
+        d1.resume_position = 12.5;
+        app.displays.push(d1);
+        app.restore_displays_with_delay(Some(Duration::from_millis(500)))
+            .unwrap();
+        assert_eq!(app.displays.len(), 2);
+        assert_eq!(app.displays[1].monitor, "DISP2");
+        assert_eq!(app.displays[1].recovery.as_ref().unwrap().2, wall);
+        assert_eq!(app.displays[1].resume_position, 12.5);
+
+        // Pinned single display must NOT auto-extend to DISP3.
+        app.settings.monitor = "DISP1".into();
+        app.settings.monitor_pinned = true;
+        app.monitors.push(Monitor {
+            name: "DISP3".into(),
+            rect: rect2,
+            work_rect: rect2,
+            primary: false,
+        });
+        app.restore_displays_with_delay(Some(Duration::from_millis(500)))
+            .unwrap();
+        assert_eq!(app.displays.len(), 2);
+    }
+
+    #[test]
+    fn disconnected_display_skips_fast_poll_status_waiting_and_restart() {
+        let rect1 = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let wall1 = PathBuf::from(r"C:\wallpaperlive-disconnect-test\a.mp4");
+        let wall2 = PathBuf::from(r"C:\wallpaperlive-disconnect-test\b.mp4");
+        let mut app = fixture();
+        app.monitors = vec![Monitor {
+            name: "DISP1".into(),
+            rect: rect1,
+            work_rect: rect1,
+            primary: true,
+        }];
+        let mut d1 = DisplayState::new("DISP1".into());
+        d1.dormant = Some(Dormant {
+            path: wall1.clone(),
+            position: 2.0,
+        });
+        let mut d2 = DisplayState::new("DISP2".into());
+        d2.recovery = Some((Instant::now() + Duration::from_secs(1), 0, wall2.clone()));
+        app.displays = vec![d1, d2];
+        app.settings.wallpapers = vec![("DISP1".into(), wall1), ("DISP2".into(), wall2)];
+
+        // Disconnected DISP2 recovery must NOT lock timer into 500ms fast polling.
+        assert!(!app.needs_fast_monitor());
+
+        // Status must report connected displays only (0 waiting, not 1 waiting).
+        app.update_status();
+        let status = app.status_cache.borrow().0.clone();
+        assert!(status.contains("0 waiting"), "unexpected status: {status}");
+
+        // Restarting when only DISP2 exists (disconnected) must skip it instead of spawning on DISP1.
+        app.displays.remove(0);
+        assert!(app.restart_active_wallpapers().is_ok());
+        assert!(app.displays[0].playback.is_none());
+        assert!(app.displays[0].recovery.is_some());
+    }
+
+    #[test]
+    fn removed_file_in_tracked_folder_does_not_reimport_until_explicitly_readded() {
+        let root = std::env::temp_dir().join(format!(
+            "wl-exclude-app-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let keep = root.join("keep.mp4");
+        let drop_me = root.join("drop.mp4");
+        fs::write(&keep, b"keep").unwrap();
+        fs::write(&drop_me, b"drop").unwrap();
+        let canon_keep = validate_media(&keep).unwrap();
+        let canon_drop = validate_media(&drop_me).unwrap();
+
+        let mut app = fixture();
+        app.config = root.join("settings.ini");
+        app.import_folder(&root).unwrap();
+        assert_eq!(app.library.len(), 2);
+
+        app.marked = vec![canon_drop.clone()];
+        app.remove_selected().unwrap();
+        assert_eq!(app.library, vec![canon_keep.clone()]);
+        assert_eq!(app.excluded_files, vec![canon_drop.clone()]);
+
+        // Re-syncing tracked folder must NOT bring the removed file back.
+        app.last_folder_sync = None;
+        app.sync_imported_folders();
+        assert_eq!(app.library, vec![canon_keep.clone()]);
+
+        // Persisted recent.txt round-trips the exclusion cleanly.
+        let text = fs::read_to_string(root.join("recent.txt")).unwrap();
+        let decoded = crate::library::decode(&text).unwrap();
+        assert_eq!(decoded.files, vec![canon_keep.clone()]);
+        assert_eq!(decoded.roots.len(), 1);
+        assert_eq!(decoded.excluded, vec![canon_drop.clone()]);
+
+        // Explicitly adding the file back clears its exclusion.
+        app.add_media(canon_drop.clone()).unwrap();
+        assert!(app.excluded_files.is_empty());
+        assert!(app.library.contains(&canon_drop));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_file_names_and_image_extension_classification() {
+        let single: Vec<u16> = "C:\\media\\one.mp4\0\0".encode_utf16().collect();
+        assert_eq!(
+            parse_open_file_names(&single),
+            vec![PathBuf::from(r"C:\media\one.mp4")]
+        );
+        let multi: Vec<u16> = "C:\\media\0one.mp4\0two.png\0\0".encode_utf16().collect();
+        assert_eq!(
+            parse_open_file_names(&multi),
+            vec![
+                PathBuf::from(r"C:\media\one.mp4"),
+                PathBuf::from(r"C:\media\two.png"),
+            ]
+        );
+        assert!(parse_open_file_names(&[0, 0]).is_empty());
+
+        for img in ["a.png", "b.JPG", "c.webp", "d.gif", "e.apng", "f.bmp"] {
+            assert!(crate::core::image_extension(Path::new(img)), "{img}");
+        }
+        for vid in ["a.mp4", "b.MKV", "c.webm", "d.mov"] {
+            assert!(!crate::core::image_extension(Path::new(vid)), "{vid}");
+        }
+    }
+
+    #[test]
+    fn library_delete_shortcut_requires_library_tab_non_edit_and_marked_items() {
+        assert!(library_delete_shortcut_allowed(
+            visuals::Tab::Library,
+            false,
+            true,
+            VK_DELETE.0
+        ));
+        assert!(!library_delete_shortcut_allowed(
+            visuals::Tab::Library,
+            true,
+            true,
+            VK_DELETE.0
+        ));
+        assert!(!library_delete_shortcut_allowed(
+            visuals::Tab::Library,
+            false,
+            false,
+            VK_DELETE.0
+        ));
+        assert!(!library_delete_shortcut_allowed(
+            visuals::Tab::Settings,
+            false,
+            true,
+            VK_DELETE.0
+        ));
+        assert!(!library_delete_shortcut_allowed(
+            visuals::Tab::Clock,
+            false,
+            true,
+            VK_DELETE.0
+        ));
+        assert!(!library_delete_shortcut_allowed(
+            visuals::Tab::Library,
+            false,
+            true,
+            VK_SPACE.0
+        ));
+    }
+
+    #[test]
+    fn per_display_badges_collapse_for_all_displays_and_distinguish_mixed_monitors() {
+        assert_eq!(format_display_badge(&[1], 1, 1), "Active");
+        assert_eq!(format_display_badge(&[1, 2], 2, 1), "Active");
+        assert_eq!(format_display_badge(&[1], 2, 2), "Display 1");
+        assert_eq!(format_display_badge(&[2], 2, 2), "Display 2");
+        assert_eq!(format_display_badge(&[2], 2, 1), "Display 2");
+        assert_eq!(format_display_badge(&[1, 3], 3, 2), "D1, D3");
+        assert_eq!(format_display_badge(&[1, 2, 4], 4, 2), "D1, D2 +1");
+
+        let rect = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let wall_a = PathBuf::from(r"C:\wallpaperlive-badge-test\a.mp4");
+        let wall_b = PathBuf::from(r"C:\wallpaperlive-badge-test\b.mp4");
+        let mut app = fixture();
+        app.monitors = vec![
+            Monitor {
+                name: "DISP1".into(),
+                rect,
+                work_rect: rect,
+                primary: true,
+            },
+            Monitor {
+                name: "DISP2".into(),
+                rect,
+                work_rect: rect,
+                primary: false,
+            },
+        ];
+        let mut d1 = DisplayState::new("DISP1".into());
+        d1.dormant = Some(Dormant {
+            path: wall_a.clone(),
+            position: 0.0,
+        });
+        let mut d2 = DisplayState::new("DISP2".into());
+        d2.dormant = Some(Dormant {
+            path: wall_a.clone(),
+            position: 0.0,
+        });
+        app.displays = vec![d1, d2];
+        assert_eq!(
+            app.active_display_badges(),
+            vec![(wall_a.clone(), "Active".to_owned())]
+        );
+
+        app.displays[1].dormant = Some(Dormant {
+            path: wall_b.clone(),
+            position: 0.0,
+        });
+        assert_eq!(
+            app.active_display_badges(),
+            vec![
+                (wall_a.clone(), "Display 1".to_owned()),
+                (wall_b.clone(), "Display 2".to_owned()),
+            ]
+        );
     }
 }

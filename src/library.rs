@@ -59,6 +59,12 @@ fn in_folder(path: &Path, folder: &Path) -> bool {
         })
     })
 }
+pub fn in_any_folder(path: &Path, folders: &[PathBuf]) -> bool {
+    folders.iter().any(|folder| in_folder(path, folder))
+}
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    key(a) == key(b)
+}
 fn clean_directory(path: &Path) -> Result<PathBuf, String> {
     let canonical = path
         .canonicalize()
@@ -199,17 +205,28 @@ fn drive_root_available(path: &Path) -> bool {
 }
 
 /// Prunes entries whose files were deleted on mounted drives and appends new live media
-/// discovered inside imported `roots`, preserving order and enforcing `MAX_FILES`.
-/// Returns `true` if `files` changed.
-pub fn sync_folders(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> bool {
+/// discovered inside imported `roots` (skipping explicitly `excluded` paths), preserving order
+/// and enforcing `MAX_FILES`. Returns `true` if `files` or `excluded` changed.
+pub fn sync_folders(
+    files: &mut Vec<PathBuf>,
+    roots: &[PathBuf],
+    excluded: &mut Vec<PathBuf>,
+) -> bool {
     let before_len = files.len();
     files.retain(|path| path.is_file() || !drive_root_available(path));
     let mut changed = files.len() != before_len;
+
+    let before_excluded = excluded.len();
+    excluded.retain(|path| {
+        in_any_folder(path, roots) && (path.is_file() || !drive_root_available(path))
+    });
+    changed |= excluded.len() != before_excluded;
 
     if roots.is_empty() || files.len() >= MAX_FILES {
         return changed;
     }
     let mut seen: HashSet<String> = files.iter().map(|path| key(path)).collect();
+    let skip: HashSet<String> = excluded.iter().map(|path| key(path)).collect();
     for root in roots {
         if files.len() >= MAX_FILES {
             break;
@@ -224,7 +241,8 @@ pub fn sync_folders(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> bool {
             if files.len() >= MAX_FILES {
                 break;
             }
-            if seen.insert(key(&file)) {
+            let file_key = key(&file);
+            if !skip.contains(&file_key) && seen.insert(file_key) {
                 files.push(file);
                 changed = true;
             }
@@ -233,47 +251,79 @@ pub fn sync_folders(files: &mut Vec<PathBuf>, roots: &[PathBuf]) -> bool {
     changed
 }
 
-pub fn decode(text: &str) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DecodedLibrary {
+    pub files: Vec<PathBuf>,
+    pub roots: Vec<PathBuf>,
+    pub excluded: Vec<PathBuf>,
+}
+
+pub fn decode(text: &str) -> Result<DecodedLibrary, String> {
     let mut lines = text.lines();
     let version = lines.next().ok_or("Library is empty or invalid")?;
     if !matches!(version, "version=1" | "version=2") {
         return Err("Invalid library version".into());
     }
+    enum EntryKind {
+        File,
+        Folder,
+        Exclude,
+    }
     let mut files = Vec::new();
     let mut seen_files = HashSet::new();
     let mut roots = Vec::new();
     let mut seen_roots = HashSet::new();
+    let mut excluded = Vec::new();
+    let mut seen_excluded = HashSet::new();
     for line in lines {
-        let (folder, text) = if version == "version=1" {
-            (false, line)
+        let (kind, text) = if version == "version=1" {
+            (EntryKind::File, line)
         } else if let Some(text) = line.strip_prefix("file=") {
-            (false, text)
+            (EntryKind::File, text)
         } else if let Some(text) = line.strip_prefix("folder=") {
-            (true, text)
+            (EntryKind::Folder, text)
+        } else if let Some(text) = line.strip_prefix("exclude=") {
+            (EntryKind::Exclude, text)
         } else {
             return Err("Invalid library entry".into());
         };
         let path = PathBuf::from(text);
         validate_path_syntax(&path)?;
-        if folder {
-            if seen_roots.insert(path.clone()) {
-                roots.push(path);
+        match kind {
+            EntryKind::Folder => {
+                if seen_roots.insert(key(&path)) {
+                    roots.push(path);
+                }
             }
-        } else {
-            if !supported_extension(&path) {
-                return Err("Invalid library media format".into());
+            EntryKind::File => {
+                if !supported_extension(&path) {
+                    return Err("Invalid library media format".into());
+                }
+                if seen_files.insert(key(&path)) {
+                    files.push(path);
+                }
             }
-            if seen_files.insert(path.clone()) {
-                files.push(path);
+            EntryKind::Exclude => {
+                if !supported_extension(&path) {
+                    return Err("Invalid library media format".into());
+                }
+                if seen_excluded.insert(key(&path)) {
+                    excluded.push(path);
+                }
             }
         }
-        if files.len() > MAX_FILES || roots.len() > MAX_FILES {
+        if files.len() > MAX_FILES || roots.len() > MAX_FILES || excluded.len() > MAX_FILES {
             return Err("Library exceeds 4096 entries".into());
         }
     }
     files.shrink_to_fit();
     roots.shrink_to_fit();
-    Ok((files, roots))
+    excluded.shrink_to_fit();
+    Ok(DecodedLibrary {
+        files,
+        roots,
+        excluded,
+    })
 }
 
 #[cfg(test)]
@@ -324,15 +374,28 @@ mod tests {
     #[test]
     fn library_versions_preserve_folder_roots_and_missing_files() {
         let file = PathBuf::from(r"C:\media\nested\missing.mp4");
+        let excluded = PathBuf::from(r"C:\media\removed.mp4");
         assert_eq!(
             decode("version=1\nC:\\media\\nested\\missing.mp4\n").unwrap(),
-            (vec![file.clone()], vec![])
+            DecodedLibrary {
+                files: vec![file.clone()],
+                roots: vec![],
+                excluded: vec![],
+            }
         );
         assert_eq!(
-            decode("version=2\nfolder=C:\\media\nfile=C:\\media\\nested\\missing.mp4\n").unwrap(),
-            (vec![file], vec![PathBuf::from(r"C:\media")])
+            decode(
+                "version=2\nfolder=C:\\media\nexclude=C:\\media\\removed.mp4\nfile=C:\\media\\nested\\missing.mp4\n"
+            )
+            .unwrap(),
+            DecodedLibrary {
+                files: vec![file],
+                roots: vec![PathBuf::from(r"C:\media")],
+                excluded: vec![excluded],
+            }
         );
         assert!(decode("version=2\nfile=https://evil.invalid/a.mp4\n").is_err());
+        assert!(decode("version=2\nexclude=https://evil.invalid/a.mp4\n").is_err());
         assert!(decode("version=2\nfolder=C:\\media\nbad=value\n").is_err());
     }
 
@@ -424,23 +487,33 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let kept = root.join("kept.mp4");
         let added = root.join("added.mp4");
+        let skipped = root.join("skipped.mp4");
         let missing = root.join("deleted.mp4");
         fs::write(&kept, b"kept").unwrap();
+        fs::write(&skipped, b"skipped").unwrap();
         let canonical_kept = validate_media(&kept).unwrap();
+        let canonical_skipped = validate_media(&skipped).unwrap();
         let mut files = vec![canonical_kept.clone(), missing];
         let roots = vec![root.clone()];
+        let mut excluded = vec![canonical_skipped.clone()];
 
-        // First sync prunes missing entry (same mounted drive) without inventing new files.
-        assert!(sync_folders(&mut files, &roots));
+        // First sync prunes missing entry (same mounted drive) without re-importing excluded files.
+        assert!(sync_folders(&mut files, &roots, &mut excluded));
         assert_eq!(files, vec![canonical_kept.clone()]);
-        assert!(!sync_folders(&mut files, &roots));
+        assert_eq!(excluded, vec![canonical_skipped.clone()]);
+        assert!(!sync_folders(&mut files, &roots, &mut excluded));
 
         // Adding a new live file in the tracked root is discovered automatically.
         fs::write(&added, b"new").unwrap();
         let canonical_added = validate_media(&added).unwrap();
-        assert!(sync_folders(&mut files, &roots));
+        assert!(sync_folders(&mut files, &roots, &mut excluded));
         assert_eq!(files, vec![canonical_kept, canonical_added]);
-        assert!(!sync_folders(&mut files, &roots));
+        assert!(!sync_folders(&mut files, &roots, &mut excluded));
+
+        // Removing the excluded file from disk prunes its stale exclusion record.
+        let _ = fs::remove_file(&skipped);
+        assert!(sync_folders(&mut files, &roots, &mut excluded));
+        assert!(excluded.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

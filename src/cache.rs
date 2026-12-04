@@ -513,15 +513,7 @@ pub fn prepare_local_with_options(
         cached: false,
         note: "Original media".into(),
     };
-    let image_file = matches!(
-        source
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("gif" | "apng" | "png" | "jpg" | "jpeg" | "bmp" | "webp")
-    );
-    if info.image || image_file {
+    if info.image || crate::core::image_extension(&source) {
         prepared.note = "Original image (video cache only)".into();
         return Ok(prepared);
     }

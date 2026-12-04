@@ -581,13 +581,14 @@ struct Skin {
     selected: Option<PathBuf>,
     marked: Vec<PathBuf>,
     playing: Vec<PathBuf>,
+    playing_badges: HashMap<PathBuf, String>,
     library_empty: bool,
     tiles: HashMap<usize, PathBuf>,
     thumbnails: HashMap<PathBuf, ThumbEntry>,
     thumb_seq: u64,
     tab: Tab,
 }
-thread_local! {static SKIN:RefCell<Skin>=RefCell::new(Skin{selected:None,marked:Vec::new(),playing:Vec::new(),library_empty:true,tiles:HashMap::new(),thumbnails:HashMap::new(),thumb_seq:0,tab:Tab::Library});}
+thread_local! {static SKIN:RefCell<Skin>=RefCell::new(Skin{selected:None,marked:Vec::new(),playing:Vec::new(),playing_badges:HashMap::new(),library_empty:true,tiles:HashMap::new(),thumbnails:HashMap::new(),thumb_seq:0,tab:Tab::Library});}
 pub fn library_empty(value: bool) {
     SKIN.with(|s| s.borrow_mut().library_empty = value);
 }
@@ -595,8 +596,13 @@ pub fn marked(paths: &[PathBuf]) {
     SKIN.with(|skin| skin.borrow_mut().marked = paths.to_vec());
 }
 pub fn playing(path: Option<PathBuf>) {
-    SKIN.with(|s| s.borrow_mut().playing = path.into_iter().collect());
+    SKIN.with(|s| {
+        let mut skin = s.borrow_mut();
+        skin.playing = path.into_iter().collect();
+        skin.playing_badges.clear();
+    });
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn playing_all(paths: &[PathBuf]) {
     SKIN.with(|s| {
         let mut skin = s.borrow_mut();
@@ -604,7 +610,33 @@ pub fn playing_all(paths: &[PathBuf]) {
             skin.playing.clear();
             skin.playing.extend_from_slice(paths);
         }
+        skin.playing_badges.clear();
     });
+}
+pub fn playing_displays(entries: &[(PathBuf, String)]) -> bool {
+    SKIN.with(|s| {
+        let mut skin = s.borrow_mut();
+        let same_paths = skin.playing.len() == entries.len()
+            && skin
+                .playing
+                .iter()
+                .zip(entries.iter())
+                .all(|(cur, (path, _))| cur == path);
+        let same_badges = skin.playing_badges.len() == entries.len()
+            && entries
+                .iter()
+                .all(|(path, badge)| skin.playing_badges.get(path) == Some(badge));
+        if same_paths && same_badges {
+            return false;
+        }
+        skin.playing.clear();
+        skin.playing_badges.clear();
+        for (path, badge) in entries {
+            skin.playing.push(path.clone());
+            skin.playing_badges.insert(path.clone(), badge.clone());
+        }
+        true
+    })
 }
 pub fn selected(path: Option<PathBuf>) {
     SKIN.with(|s| {
@@ -1653,6 +1685,7 @@ pub fn clear() {
         skin.selected = None;
         skin.marked.clear();
         skin.playing.clear();
+        skin.playing_badges.clear();
         skin.library_empty = true;
     });
     ANIM.with(|a| {
@@ -1735,6 +1768,7 @@ pub fn trim_for_tray() {
         let mut skin = s.borrow_mut();
         skin.marked.shrink_to_fit();
         skin.playing.shrink_to_fit();
+        skin.playing_badges.shrink_to_fit();
         skin.tiles.shrink_to_fit();
     });
 }
@@ -3409,6 +3443,27 @@ unsafe fn draw_glass_label(req: GlassLabelReq<'_>) -> bool {
     }
 }
 
+unsafe fn measure_label_width(dc: HDC, text: &str, size: i32, bold: bool) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut bounds = RECT::default();
+    // SAFETY: selects cached font temporarily for read-only DrawTextW(DT_CALCRECT) measurement.
+    unsafe {
+        let font = cached_font(size, bold);
+        let old = SelectObject(dc, font);
+        let _ = DrawTextW(
+            dc,
+            &mut wide,
+            &mut bounds,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+    }
+    (bounds.right - bounds.left).max(0)
+}
+
 unsafe fn label(
     dc: HDC,
     text: &str,
@@ -3674,7 +3729,7 @@ unsafe fn draw_item_into(
         };
         if id == PREVIEW || (TILE_BASE..TILE_BASE + 9).contains(&id) {
             let mut active_tile = false;
-            let mut playing = false;
+            let mut playing_badge: Option<String> = None;
             let mut missing_label = None;
             let mut title_text = None;
             let mut checked = None;
@@ -3703,7 +3758,16 @@ unsafe fn draw_item_into(
                 };
                 let active = id != PREVIEW && path.is_some() && path == skin.selected.as_ref();
                 active_tile = active;
-                playing = path.is_some_and(|path| skin.playing.contains(path));
+                if let Some(path) = path
+                    && skin.playing.contains(path)
+                {
+                    playing_badge = Some(
+                        skin.playing_badges
+                            .get(path)
+                            .cloned()
+                            .unwrap_or_else(|| "Active".to_owned()),
+                    );
+                }
                 let card_color = if id == PREVIEW {
                     INK
                 } else if active {
@@ -3830,8 +3894,10 @@ unsafe fn draw_item_into(
                     TEXT,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
-                if playing {
-                    let badge_w = s(46);
+                if let Some(ref badge_text) = playing_badge {
+                    let text_w = measure_label_width(dc, badge_text, s(10), true);
+                    let max_w = (area.right - area.left - s(10)).max(s(46));
+                    let badge_w = (text_w + s(14)).max(s(46)).min(max_w);
                     let badge_h = s(18);
                     let badge_rect = rect(
                         area.right - badge_w - s(5),
@@ -3845,12 +3911,12 @@ unsafe fn draw_item_into(
                     }
                     label(
                         dc,
-                        "Active",
+                        badge_text,
                         badge_rect,
                         s(10),
                         true,
                         TEXT_ON_DARK,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
                 }
             }

@@ -15,6 +15,29 @@ Release history for WallpaperLive. Each version describes its own changes; older
 
 ---
 
+## v0.2.8
+
+### Added
+
+- **Default `All displays` auto-extend across connected monitors and projectors:** New installations and non-pinned single-display configs now default to `All displays` (`*`), automatically extending the active wallpaper onto newly connected external monitors or projectors while preserving explicit per-display assignments (`monitor_pinned`).
+- **Per-display Library badges:** When multiple monitors display different wallpapers (or only a subset of monitors is active), Library tiles dynamically display `Display 1`, `Display 2`, `D1, D3`, or `D1, D2 +N` with DPI-measured pill widths, collapsing cleanly back to `Active` on single-monitor or uniform `All displays` setups.
+- **Library `Delete` keyboard shortcut & multi-file/folder import:** Pressing `Delete` in the Library tab (outside Search/edit inputs) triggers the confirmed `Remove` flow for marked items; `Add wallpaper` supports multi-file selection (`OFN_ALLOWMULTISELECT`), and drag-and-drop accepts multiple files and folders directly.
+
+### Fixed & Performance
+
+- **Multi-monitor Extend / Projector wallpaper recovery while apps are maximized:** Soft-paused states (maximized/fullscreen/occluded/battery/manual) no longer block desktop surface recovery, dormant wake, or Windows 11 24H2 `WorkerW` Z-order self-healing (`Surface::ensure_placement` + `workerw_in_front_of` + `parent_covers_rect`), so connecting or extending to a second screen/projector restores wallpapers immediately without needing Show Desktop.
+- **Disconnected display cleanup & idle power hygiene:** Unplugging a second monitor or switching to PC screen only / Duplicate no longer leaves WallpaperLive stuck in 500ms fast polling or `"1 waiting"` status, prevents Quality/GPU restarts from spawning an overlapping player on the primary monitor, and clears stale disconnected assignments when applying a new wallpaper in `All displays` mode.
+- **Day Clock layering, DPI, and wake resilience:** Re-syncs Day Clock Z-order whenever `Surface::ensure_placement` adjusts a wallpaper layer, validates parent visibility and layer handle changes (`cached_layer`) in `clock_widget`, refreshes Day Clock coordinates after display settle and DPI changes, and restores visibility on session unlock and wake from display sleep/suspend.
+- **Tracked-folder removal persistence & right-click `Remove` refresh:** Removing items belonging to an imported `Add folder` root now persists `exclude=<path>` in `recent.txt` so panel reopen syncs do not re-import removed entries until explicitly re-added; right-click tile `Remove from library` now refreshes the Library grid and status immediately.
+- **Zero-spawn image cache skip, Slideshow accuracy & multi-display audio/FPS polish:** Still images, GIFs, and APNGs now skip spawning the `--prepare-cache` child process (`libmpv-2.dll`) on non-Native presets; Slideshow ignores transient Search text and checks only connected target displays; multi-monitor audio prefers connected video displays over still images; multi-monitor FPS changes use `effective_source_fps`; and TransparentBar cold-launch reuses the initial `LIST` response.
+
+### Verification and limits
+
+- Update application, manifest, and WiX/MSIX installer metadata to `0.2.8`.
+- Release v0.2.8 publishes `wallpaperlivesetup-v0.2.8.msi` and `SHA256SUMS.txt` via the GitHub Actions Release workflow.
+
+---
+
 ## v0.2.7
 
 ### Added

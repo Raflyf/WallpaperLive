@@ -241,7 +241,11 @@ fn discover_desktop_layer() -> Option<DesktopLayer> {
 fn layer_still_valid(layer: DesktopLayer) -> bool {
     !layer.parent.0.is_null()
         && !layer.icons.0.is_null()
-        && unsafe { IsWindow(layer.parent).as_bool() && IsWindow(layer.icons).as_bool() }
+        && unsafe {
+            IsWindow(layer.parent).as_bool()
+                && IsWindowVisible(layer.parent).as_bool()
+                && IsWindow(layer.icons).as_bool()
+        }
 }
 
 // --- DirectComposition presenter for Win11 24H2+ WS_CHILD behind SHELLDLL_DefView ---
@@ -1985,7 +1989,7 @@ fn sync_inner(owner: HWND, action_msg: u32, cfg: ClockConfig, repositioning: boo
             return (true, 0, [0, 0]);
         };
         let valid = rt.hwnd != 0 && unsafe { IsWindow(HWND(rt.hwnd as *mut c_void)).as_bool() };
-        if !valid || rt.behind_attached != actual_behind {
+        if !valid || rt.behind_attached != actual_behind || rt.cached_layer != layer {
             (true, rt.hwnd, rt.hooks)
         } else {
             (false, rt.hwnd, rt.hooks)
